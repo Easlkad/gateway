@@ -34,9 +34,14 @@ type Config struct {
 	ClientIPHeader string `json:"client_ip_header"`
 	// UpstreamIPHeader is the header the gateway puts the client address in
 	// for upstreams. Default X-Real-IP.
-	UpstreamIPHeader string  `json:"upstream_ip_header"`
-	Server           Server  `json:"server"`
-	Routes           []Route `json:"routes"`
+	UpstreamIPHeader string `json:"upstream_ip_header"`
+	// Home is the site the error pages link back to, e.g.
+	// https://lab.easlkad.live/. Empty for no link.
+	Home string `json:"home"`
+	// IPLimit is a limit per client address over all routes together.
+	IPLimit *Limit  `json:"ip_limit"`
+	Server  Server  `json:"server"`
+	Routes  []Route `json:"routes"`
 
 	// Trusted is TrustedProxies parsed.
 	Trusted []netip.Prefix `json:"-"`
@@ -68,9 +73,52 @@ type Route struct {
 	Methods      []string `json:"methods"`        // default GET, HEAD
 	// MaxConns caps the connections to the upstream. Default 64.
 	MaxConns int `json:"max_conns"`
+	// RateLimit is a limit per client address on this route.
+	RateLimit *Limit  `json:"rate_limit"`
+	Breaker   Breaker `json:"breaker"`
 
 	// UpstreamURL is Upstream parsed.
 	UpstreamURL *url.URL `json:"-"`
+}
+
+// Algorithms are the rate limiting algorithms of the throttle library.
+var Algorithms = []string{"token_bucket", "leaky_bucket", "fixed_window", "sliding_window", "sliding_log"}
+
+// Limit is a rate limit policy: Rate requests per Per. For the buckets,
+// Burst is their capacity; the window algorithms allow Rate per window.
+type Limit struct {
+	Algorithm string   `json:"algorithm"` // default token_bucket
+	Rate      int      `json:"rate"`
+	Per       Duration `json:"per"`   // default 1s
+	Burst     int      `json:"burst"` // default Rate; buckets only
+}
+
+// Bucket reports whether the algorithm has a Burst.
+func (l *Limit) Bucket() bool { return strings.HasSuffix(l.Algorithm, "_bucket") }
+
+// Breaker is the circuit breaker of a route's upstream. Routes that share an
+// upstream share its breaker, so they must configure it the same way.
+//
+// It opens when at least MinRequests requests in Window got an outcome and
+// FailureRatio of them failed, or when HealthFailures health checks in a
+// row failed. It stays open for OpenFor, doubled after every failed retry up
+// to MaxOpenFor, then lets one request through (half-open) to decide.
+type Breaker struct {
+	Disabled     bool     `json:"disabled"`
+	Window       Duration `json:"window"`        // default 10s
+	MinRequests  int      `json:"min_requests"`  // default 10
+	FailureRatio float64  `json:"failure_ratio"` // default 0.5
+	OpenFor      Duration `json:"open_for"`      // default 15s
+	MaxOpenFor   Duration `json:"max_open_for"`  // default 2m
+	// Count5xx counts 5xx answers of the upstream as failures. By default
+	// only failures to get an answer (connection errors, timeouts) count:
+	// the demos answer 503 on purpose, which says nothing about their health.
+	Count5xx bool `json:"count_5xx"`
+	// NoHealthCheck turns off the periodic GET of HealthPath.
+	NoHealthCheck  bool     `json:"no_health_check"`
+	HealthPath     string   `json:"health_path"`     // default /healthz
+	HealthInterval Duration `json:"health_interval"` // default 5s
+	HealthFailures int      `json:"health_failures"` // default 3
 }
 
 // Duration is a time.Duration written as a string such as "30s".
@@ -147,6 +195,7 @@ func (c *Config) defaults() {
 	if c.UpstreamIPHeader == "" {
 		c.UpstreamIPHeader = "X-Real-IP"
 	}
+	c.IPLimit.defaults()
 	for i := range c.Routes {
 		r := &c.Routes[i]
 		if len(r.Listen) == 0 {
@@ -165,6 +214,89 @@ func (c *Config) defaults() {
 		for j, h := range r.Hosts {
 			r.Hosts[j] = strings.ToLower(h)
 		}
+		r.RateLimit.defaults()
+		b := &r.Breaker
+		def(&b.Window, 10*time.Second)
+		def(&b.OpenFor, 15*time.Second)
+		def(&b.MaxOpenFor, 2*time.Minute)
+		def(&b.HealthInterval, 5*time.Second)
+		if b.MinRequests == 0 {
+			b.MinRequests = 10
+		}
+		if b.FailureRatio == 0 {
+			b.FailureRatio = 0.5
+		}
+		if b.HealthPath == "" {
+			b.HealthPath = "/healthz"
+		}
+		if b.HealthFailures == 0 {
+			b.HealthFailures = 3
+		}
+	}
+}
+
+func (l *Limit) defaults() {
+	if l == nil {
+		return
+	}
+	if l.Algorithm == "" {
+		l.Algorithm = "token_bucket"
+	}
+	if l.Per == 0 {
+		l.Per = Duration(time.Second)
+	}
+	if l.Burst == 0 && l.Bucket() {
+		l.Burst = l.Rate
+	}
+}
+
+func (l *Limit) validate(at string, bad func(string, ...any)) {
+	if l == nil {
+		return
+	}
+	if !slices.Contains(Algorithms, l.Algorithm) {
+		bad("%s: algorithm %q is not one of %s", at, l.Algorithm, strings.Join(Algorithms, ", "))
+		return
+	}
+	if l.Rate <= 0 {
+		bad("%s: rate must be positive", at)
+	}
+	if l.Per <= 0 {
+		bad("%s: per must be positive", at)
+	} else if l.Rate > 0 && l.Bucket() && l.Per.D()/time.Duration(l.Rate) == 0 {
+		bad("%s: rate is more than one per nanosecond", at)
+	}
+	switch {
+	case !l.Bucket() && l.Burst != 0:
+		bad("%s: burst is only for token_bucket and leaky_bucket", at)
+	case l.Burst < 0:
+		bad("%s: burst must be positive", at)
+	}
+}
+
+func (b *Breaker) validate(at string, bad func(string, ...any)) {
+	for _, d := range []struct {
+		name string
+		d    Duration
+	}{{"window", b.Window}, {"open_for", b.OpenFor}, {"max_open_for", b.MaxOpenFor}, {"health_interval", b.HealthInterval}} {
+		if d.d <= 0 {
+			bad("%s: breaker.%s must be positive", at, d.name)
+		}
+	}
+	if b.MaxOpenFor < b.OpenFor {
+		bad("%s: breaker.max_open_for is shorter than open_for", at)
+	}
+	if b.MinRequests < 1 {
+		bad("%s: breaker.min_requests must be positive", at)
+	}
+	if !(b.FailureRatio > 0 && b.FailureRatio <= 1) {
+		bad("%s: breaker.failure_ratio must be above 0 and at most 1", at)
+	}
+	if b.HealthFailures < 1 {
+		bad("%s: breaker.health_failures must be positive", at)
+	}
+	if !strings.HasPrefix(b.HealthPath, "/") || strings.ContainsAny(b.HealthPath, "?# ") {
+		bad("%s: breaker.health_path %q is not a path", at, b.HealthPath)
 	}
 }
 
@@ -199,6 +331,13 @@ func (c *Config) validate() error {
 		bad("upstream_ip_header: %q is not a header name", c.UpstreamIPHeader)
 	}
 
+	c.IPLimit.validate("ip_limit", bad)
+	if c.Home != "" {
+		if u, err := url.Parse(c.Home); err != nil || u.Scheme != "http" && u.Scheme != "https" || u.Host == "" {
+			bad("home: %q is not an http(s) URL", c.Home)
+		}
+	}
+
 	s := c.Server
 	for _, d := range []struct {
 		name string
@@ -231,6 +370,8 @@ func (c *Config) validate() error {
 	// Per listener: which route owns each host, and the catch-all route.
 	owner := map[string]map[string]string{}
 	catchAll := map[string]string{}
+	// The breaker config of each upstream, from the first route using it.
+	breakers := map[string]Breaker{}
 	for i := range c.Routes {
 		r := &c.Routes[i]
 		at := fmt.Sprintf("routes[%d]", i)
@@ -250,6 +391,15 @@ func (c *Config) validate() error {
 			bad("%s: upstream: %v", at, err)
 		}
 		r.UpstreamURL = u
+		r.RateLimit.validate(at+": rate_limit", bad)
+		r.Breaker.validate(at, bad)
+		if u != nil {
+			if b, ok := breakers[u.String()]; !ok {
+				breakers[u.String()] = r.Breaker
+			} else if b != r.Breaker {
+				bad("%s: breaker differs from that of another route to %s", at, u)
+			}
+		}
 
 		if r.Timeout < 0 {
 			bad("%s: timeout must be positive", at)

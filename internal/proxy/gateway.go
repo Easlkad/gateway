@@ -5,29 +5,49 @@ package proxy
 
 import (
 	"context"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/netip"
 	"runtime/debug"
 	"slices"
+	"sync"
 	"time"
 
+	"github.com/Easlkad/gateway/internal/breaker"
 	"github.com/Easlkad/gateway/internal/config"
+	"github.com/Easlkad/gateway/internal/limit"
+	"github.com/Easlkad/throttle"
 	"github.com/Easlkad/throttle/throttlehttp"
 )
 
 // Gateway serves every route of a config.
 type Gateway struct {
 	log         *slog.Logger
+	clock       throttle.Clock
 	routes      []*route
 	listeners   map[string]*router
+	upstreams   map[string]*upstream // by upstream URL
 	drain       drainer
 	clientAddr  func(*http.Request) netip.Addr
+	limitKey    throttlehttp.KeyFunc
+	ipLimit     *limit.Policy // over all routes; nil for none
 	trusted     []netip.Prefix
 	upstreamIP  string   // header the client address goes upstream in
 	ipHeaders   []string // client address headers removed before that
 	bodyTimeout time.Duration
+	home        string // link on error pages
+
+	stop     chan struct{} // ends the health checks
+	stopOnce sync.Once
+	health   sync.WaitGroup
 }
+
+// Option configures a Gateway.
+type Option func(*Gateway)
+
+// WithClock replaces the clock of the rate limiters and breakers, for tests.
+func WithClock(c throttle.Clock) Option { return func(g *Gateway) { g.clock = c } }
 
 // router holds the routes of one listener.
 type router struct {
@@ -35,15 +55,27 @@ type router struct {
 	any   *route // takes every host not in hosts
 }
 
-// New builds the gateway for a validated config.
-func New(c *config.Config, log *slog.Logger) *Gateway {
+// New builds the gateway for a validated config and starts the health
+// checks of its upstreams; Close stops them.
+func New(c *config.Config, log *slog.Logger, opts ...Option) *Gateway {
 	g := &Gateway{
 		log:         log,
+		clock:       throttle.SystemClock,
 		listeners:   map[string]*router{},
+		upstreams:   map[string]*upstream{},
 		clientAddr:  throttlehttp.ClientAddr(c.ClientIPHeader, c.Trusted...),
+		limitKey:    throttlehttp.ClientIP(c.ClientIPHeader, c.Trusted...),
 		trusted:     c.Trusted,
 		upstreamIP:  c.UpstreamIPHeader,
 		bodyTimeout: c.Server.BodyReadTimeout.D(),
+		home:        c.Home,
+		stop:        make(chan struct{}),
+	}
+	for _, opt := range opts {
+		opt(g)
+	}
+	if c.IPLimit != nil {
+		g.ipLimit = &limit.Policy{Name: "ip", Limiter: limit.New(*c.IPLimit, throttle.WithClock(g.clock))}
 	}
 	for _, h := range []string{"X-Real-IP", "CF-Connecting-IP", "True-Client-IP", "X-Client-IP", c.ClientIPHeader, c.UpstreamIPHeader} {
 		if h = http.CanonicalHeaderKey(h); h != "" && !slices.Contains(g.ipHeaders, h) {
@@ -67,7 +99,73 @@ func New(c *config.Config, log *slog.Logger) *Gateway {
 			}
 		}
 	}
+	for _, u := range g.upstreams {
+		if u.breaker != nil && !u.cfg.NoHealthCheck {
+			g.health.Go(func() { g.checkHealth(u) })
+		}
+	}
 	return g
+}
+
+// upstream is a backend and its breaker, shared by the routes to it.
+type upstream struct {
+	url     string
+	cfg     config.Breaker
+	breaker *breaker.Breaker // nil when disabled
+}
+
+func (g *Gateway) upstream(c config.Route) *upstream {
+	key := c.UpstreamURL.String()
+	if u := g.upstreams[key]; u != nil {
+		return u
+	}
+	u := &upstream{url: key, cfg: c.Breaker}
+	if !c.Breaker.Disabled {
+		b := c.Breaker
+		u.breaker = breaker.New(breaker.Config{
+			Window:         b.Window.D(),
+			MinRequests:    b.MinRequests,
+			FailureRatio:   b.FailureRatio,
+			OpenFor:        b.OpenFor.D(),
+			MaxOpenFor:     b.MaxOpenFor.D(),
+			HealthFailures: b.HealthFailures,
+		}, g.clock, func(from, to breaker.State) {
+			g.log.Info("breaker", "upstream", c.UpstreamURL.Host, "from", from.String(), "to", to.String())
+		})
+	}
+	g.upstreams[key] = u
+	return u
+}
+
+// checkHealth asks the upstream's health path every interval until Close.
+// It has a client of its own, so a busy route cannot crowd its checks out.
+func (g *Gateway) checkHealth(u *upstream) {
+	interval := u.cfg.HealthInterval.D()
+	client := &http.Client{
+		Timeout:   min(interval, 5*time.Second),
+		Transport: &http.Transport{MaxConnsPerHost: 1, DisableCompression: true},
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	defer client.CloseIdleConnections()
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-g.stop:
+			return
+		case <-t.C:
+		}
+		ok := false
+		resp, err := client.Get(u.url + u.cfg.HealthPath)
+		if err == nil {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+			resp.Body.Close()
+			ok = resp.StatusCode >= 200 && resp.StatusCode < 300
+		}
+		u.breaker.Health(ok)
+	}
 }
 
 // Listeners returns every address the gateway serves routes on, sorted.
@@ -99,7 +197,7 @@ func (g *Gateway) Handler(listen string) http.Handler {
 		defer g.recover(rw, r)
 		rt := lr.lookup(r.Host)
 		if rt == nil {
-			fail(rw, r, http.StatusNotFound, "Nothing is served under this address.")
+			g.fail(rw, r, http.StatusNotFound, "Nothing is served under this address.")
 			return
 		}
 		rt.ServeHTTP(rw, r)
@@ -128,7 +226,7 @@ func (g *Gateway) recover(w *responseWriter, r *http.Request) {
 	if w.status != 0 {
 		panic(http.ErrAbortHandler)
 	}
-	fail(w, r, http.StatusInternalServerError, "Something went wrong in the gateway.")
+	g.fail(w, r, http.StatusInternalServerError, "Something went wrong in the gateway.")
 }
 
 // Drain ends every streaming response (SSE) and every stream that starts
@@ -136,8 +234,10 @@ func (g *Gateway) recover(w *responseWriter, r *http.Request) {
 // reconnect to the next instance. It returns how many streams it ended.
 func (g *Gateway) Drain() int { return g.drain.drain() }
 
-// Close closes idle upstream connections.
+// Close stops the health checks and closes idle upstream connections.
 func (g *Gateway) Close() {
+	g.stopOnce.Do(func() { close(g.stop) })
+	g.health.Wait()
 	for _, rt := range g.routes {
 		rt.transport.CloseIdleConnections()
 	}

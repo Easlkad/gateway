@@ -16,7 +16,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Easlkad/gateway/internal/breaker"
 	"github.com/Easlkad/gateway/internal/config"
+	"github.com/Easlkad/gateway/internal/limit"
+	"github.com/Easlkad/throttle"
 )
 
 type route struct {
@@ -26,11 +29,15 @@ type route struct {
 	methods   []string
 	allow     string
 	maxBody   int64
+	limit     *limit.Policy    // nil for none
+	breaker   *breaker.Breaker // nil when disabled
+	count5xx  bool
 	transport *http.Transport
 	proxy     *httputil.ReverseProxy
 }
 
 func (g *Gateway) newRoute(c config.Route) *route {
+	up := g.upstream(c)
 	rt := &route{
 		g:        g,
 		name:     c.Name,
@@ -38,6 +45,11 @@ func (g *Gateway) newRoute(c config.Route) *route {
 		methods:  c.Methods,
 		allow:    strings.Join(c.Methods, ", "),
 		maxBody:  c.MaxBodyBytes,
+		breaker:  up.breaker,
+		count5xx: c.Breaker.Count5xx,
+	}
+	if c.RateLimit != nil {
+		rt.limit = &limit.Policy{Name: "route", Limiter: limit.New(*c.RateLimit, throttle.WithClock(g.clock))}
 	}
 	rt.transport = &http.Transport{
 		DialContext:           (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
@@ -65,6 +77,7 @@ func (g *Gateway) newRoute(c config.Route) *route {
 type exchange struct {
 	cancel context.CancelFunc // ends the upstream request, used by Drain
 	body   *body
+	done   func(breaker.Outcome) // tells the breaker; only the first call counts
 }
 
 type exchangeKey struct{}
@@ -72,16 +85,41 @@ type exchangeKey struct{}
 func (rt *route) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !slices.Contains(rt.methods, r.Method) {
 		w.Header().Set("Allow", rt.allow)
-		fail(w, r, http.StatusMethodNotAllowed, "This method is not allowed here.")
+		rt.g.fail(w, r, http.StatusMethodNotAllowed, "This method is not allowed here.")
 		return
 	}
 	if r.ContentLength > rt.maxBody {
-		tooLarge(w, r)
+		rt.g.tooLarge(w, r)
 		return
 	}
+	// The route's own limit first: a request it refuses does not use up the
+	// client's allowance over all routes.
+	d := limit.Check(r.Context(), rt.g.limitKey(r), rt.limit, rt.g.ipLimit)
+	if d.Denied != nil {
+		d.SetHeaders(w.Header())
+		rt.g.fail(w, r, http.StatusTooManyRequests, "You are sending requests faster than this service accepts.")
+		return
+	}
+	if d.Wait > 0 && !sleep(r.Context(), d.Wait) {
+		return // the client is gone
+	}
+	done := func(breaker.Outcome) {}
+	if rt.breaker != nil {
+		var retry time.Duration
+		var ok bool
+		if done, retry, ok = rt.breaker.Allow(); !ok {
+			w.Header().Set("Retry-After", limit.Seconds(retry))
+			rt.g.fail(w, r, http.StatusServiceUnavailable, "This service failed several times in a row, so the gateway is giving it a moment to recover.")
+			return
+		}
+	}
+	// Whatever is not decided by the time the request ends (a panic, say)
+	// says nothing about the upstream.
+	defer done(breaker.Ignore)
+
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
-	ex := &exchange{cancel: cancel}
+	ex := &exchange{cancel: cancel, done: done}
 	if r.Body != nil && r.Body != http.NoBody {
 		ex.body = &body{rc: http.MaxBytesReader(w, r.Body, rt.maxBody), ctl: http.NewResponseController(w)}
 		if rt.g.bodyTimeout > 0 {
@@ -138,12 +176,31 @@ func (rt *route) modifyResponse(resp *http.Response) error {
 	h.Del("Server")
 	h.Del("X-Powered-By")
 	h.Del("X-Request-ID") // the gateway's own is already set
+	ex, _ := resp.Request.Context().Value(exchangeKey{}).(*exchange)
+	if ex == nil {
+		return nil
+	}
+	if rt.count5xx && resp.StatusCode >= 500 {
+		ex.done(breaker.Failure)
+	} else {
+		ex.done(breaker.Success)
+	}
 	if isStream(h) {
-		if ex, ok := resp.Request.Context().Value(exchangeKey{}).(*exchange); ok {
-			rt.g.drain.add(ex)
-		}
+		rt.g.drain.add(ex)
 	}
 	return nil
+}
+
+// sleep waits for d or until ctx ends, and reports whether d passed.
+func sleep(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }
 
 func isStream(h http.Header) bool {
@@ -157,10 +214,10 @@ func (rt *route) proxyError(w http.ResponseWriter, r *http.Request, err error) {
 		var mbe *http.MaxBytesError
 		switch {
 		case errors.As(berr, &mbe):
-			tooLarge(w, r)
+			rt.g.tooLarge(w, r)
 		case errors.Is(berr, os.ErrDeadlineExceeded):
 			w.Header().Set("Connection", "close")
-			fail(w, r, http.StatusRequestTimeout, "The request body arrived too slowly.")
+			rt.g.fail(w, r, http.StatusRequestTimeout, "The request body arrived too slowly.")
 		}
 		// Otherwise the client went away while sending it.
 		return
@@ -168,19 +225,21 @@ func (rt *route) proxyError(w http.ResponseWriter, r *http.Request, err error) {
 	if r.Context().Err() != nil {
 		return // the client is gone; nobody reads an answer
 	}
+	// Only now is it the upstream's fault: the body and the client were fine.
+	ex.done(breaker.Failure)
 	var ne net.Error
 	if errors.Is(err, context.DeadlineExceeded) || errors.As(err, &ne) && ne.Timeout() {
 		rt.g.log.Warn("upstream timeout", "route", rt.name, "request_id", RequestID(r.Context()), "err", err)
-		fail(w, r, http.StatusGatewayTimeout, "The service took too long to answer.")
+		rt.g.fail(w, r, http.StatusGatewayTimeout, "The service took too long to answer.")
 		return
 	}
 	rt.g.log.Warn("upstream error", "route", rt.name, "request_id", RequestID(r.Context()), "err", err)
-	fail(w, r, http.StatusBadGateway, "The service is not reachable right now.")
+	rt.g.fail(w, r, http.StatusBadGateway, "The service is not reachable right now.")
 }
 
-func tooLarge(w http.ResponseWriter, r *http.Request) {
+func (g *Gateway) tooLarge(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Connection", "close")
-	fail(w, r, http.StatusRequestEntityTooLarge, "The request body is too large.")
+	g.fail(w, r, http.StatusRequestEntityTooLarge, "The request body is too large.")
 }
 
 // body is a request body with a size limit and a read deadline. The

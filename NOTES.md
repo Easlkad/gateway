@@ -1,7 +1,17 @@
 # NOTES — gateway
 
 ## Durum (2026-10-18)
-**Aşama 1 (çekirdek proxy) bitti.** Sıradaki: Aşama 2 (throttle entegrasyonu, circuit breaker, tema uyumlu hata sayfaları). Spec: `PROJECT.md`.
+**Aşama 1 ve 2 bitti.** Sıradaki: Aşama 3 (slog access log, admin `/metrics`, halka tampon, canlı panel, "kendini dene", kanarya). Spec: `PROJECT.md`.
+
+## Aşama 2 — ne var
+- `internal/limit`: `New(config.Limit)` ile beş throttle algoritmasından bellek içi limiter. `Check(ctx, key, policies...)` sırayla sorar ve ilk retteste durur (route → ip). Böylece reddedilen istek sonraki limiti harcamaz. `Decision.Denied.Name` ("route"/"ip") Aşama 3 log/metrik için hazır. Hata olursa fail-open.
+  - Neden throttlehttp.Middleware değil: iki kez takılınca içteki `RateLimit-*` dıştakinin üstüne yazıyordu. Başlıklar yalnız 429'da set edilir, çünkü izinli yanıtlarda demoların kendi başlıklarıyla `Add` yüzünden çiftlenirdi (test var).
+- `internal/breaker`: saf durum makinesi, `throttle.Clock` (testte `throttletest.Clock`). 10 dilimli kayan pencere. `gen` sayacı eski durumdan gelen geç sonuçları atar. Half-open'da tek deneme yapılır, `Ignore` slotu boşaltır. Sağlık kontrolü half-open'da deneme yerine geçer. Open süresi açıkken sağlık kontrolüyle kısalmaz (onaylanan öneriden küçük sapma: flapping'i önlüyor). `onChange` kilit dışında çağrılır.
+- `proxy`: upstream başına `upstream{breaker}`, route'lar paylaşır (config aynı ayarı zorunlu tutar). Sıra: metot → boyut → limit → leaky wait → breaker → proxy. Sonuçlar: `modifyResponse` Success (`count_5xx` varsa 5xx Failure). `proxyError`'da gövde hatası ya da istemci gitmişse Ignore (defer), değilse Failure. Sağlık döngüsünün kendi `http.Client`'ı var, `Close()` döngüleri durdurur. `proxy.WithClock` seçeneği var.
+- `page.go`: `g.fail` `Accept: text/html` ise temalı HTML döner, CSP stil hash'i init'te hesaplanır. Değilse düz metin. `home` config alanı marka linki olur.
+- Testler: breaker birim (sahte saat: oran, kayan pencere, backoff/reset, eski sonuç, sağlık, eşzamanlı), limit (5 algoritma, leaky wait, sıra, başlıklar), config (+9 hatalı durum), proxy (429 + başlıklar, ip_limit route reddini saymıyor, güvenilir proxy anahtarı ve /64, demo başlıkları geçiyor, demo 503'ü breaker açmıyor, count_5xx aç/kapa, ulaşılamayan upstream, istemci iptali saymıyor, sağlık kontrolüyle aç/kapa, HTML sayfa + CSP hash eşleşmesi). Race `-count=3` temiz, FuzzHandler 30s temiz. Fuzz config'inde breaker kapalı: yük altında 502 → breaker 503 doğru davranış ama fuzz'un konusu değil.
+- Race komutu (Git Bash yolları bozuyor, PowerShell'den): `wsl -e docker run --rm -v /mnt/d/Personal:/src -v gomodcache:/go/pkg/mod -w /src/gateway golang:1.27.2 go test -race -count=3 ./...`
+- Aşama 4'e not: gateway limitleri demolarınkinden gevşek olmalı (dış kalkan). Değerler compose config'inde, tarayıcı testlerine göre ayarlanacak.
 
 ## Aşama 1 — ne var
 - `internal/config`: JSON, katı decode, varsayılanlar, tüm hatalar `errors.Join` ile tek seferde. Dinleyici başına host sahipliği + tek catch-all kontrolü. `ValidHost` proxy ile ortak.

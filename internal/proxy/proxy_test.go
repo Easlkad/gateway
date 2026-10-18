@@ -415,7 +415,7 @@ func FuzzHandler(f *testing.F) {
 	up := echo("a", nil)
 	defer up.Close()
 	c, err := config.Parse(strings.NewReader(`{"listen":[":8080"],"trusted_proxies":["10.0.0.0/8"],"client_ip_header":"X-Real-IP",
-		"routes":[{"name":"a","hosts":["a.example"],"upstream":"` + up.URL + `"}]}`))
+		"routes":[{"name":"a","hosts":["a.example"],"upstream":"` + up.URL + `","breaker":{"disabled":true}}]}`))
 	if err != nil {
 		f.Fatal(err)
 	}

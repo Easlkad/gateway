@@ -1,9 +1,11 @@
 {
   "listen": [":8080"],
   "admin": "127.0.0.1:9087",
+  "home": "https://lab.easlkad.live/",
   "trusted_proxies": ["172.16.0.0/12"],
   "client_ip_header": "X-Real-IP",
   "upstream_ip_header": "X-Real-IP",
+  "ip_limit": { "rate": 20, "burst": 120 },
   "server": {
     "read_header_timeout": "5s",
     "body_read_timeout": "15s",
@@ -23,13 +25,15 @@
       "upstream": "http://relay:8080",
       "methods": ["GET", "HEAD", "POST"],
       "timeout": "30s",
-      "max_body_bytes": 65536
+      "max_body_bytes": 65536,
+      "rate_limit": { "algorithm": "sliding_window", "rate": 300, "per": "1m" }
     },
     {
       "name": "quorum-local",
       "listen": [":8086"],
       "upstream": "http://quorum:8080",
-      "methods": ["GET", "HEAD", "POST"]
+      "methods": ["GET", "HEAD", "POST"],
+      "breaker": { "open_for": "10s", "health_interval": "3s" }
     }
   ]
 }

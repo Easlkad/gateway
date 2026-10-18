@@ -45,6 +45,29 @@ func TestDefaults(t *testing.T) {
 	if c.Routes[0].Hosts[0] != "a.example" || c.Routes[0].UpstreamURL.String() != "http://a:80" {
 		t.Errorf("route: %+v", c.Routes[0])
 	}
+	b := c.Routes[0].Breaker
+	if b.Window.D() != 10*time.Second || b.MinRequests != 10 || b.FailureRatio != 0.5 || b.OpenFor.D() != 15*time.Second ||
+		b.MaxOpenFor.D() != 2*time.Minute || b.HealthPath != "/healthz" || b.HealthInterval.D() != 5*time.Second ||
+		b.HealthFailures != 3 || b.Count5xx || b.Disabled || b.NoHealthCheck {
+		t.Errorf("breaker defaults: %+v", b)
+	}
+	if c.IPLimit != nil || c.Routes[0].RateLimit != nil {
+		t.Errorf("limits without config: %+v %+v", c.IPLimit, c.Routes[0].RateLimit)
+	}
+}
+
+func TestLimitDefaults(t *testing.T) {
+	c, err := config.Parse(strings.NewReader(`{"listen":[":1"],"ip_limit":{"rate":20},
+		"routes":[{"name":"a","upstream":"http://a","rate_limit":{"algorithm":"sliding_window","rate":5,"per":"1m"}}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if l := *c.IPLimit; l.Algorithm != "token_bucket" || l.Per.D() != time.Second || l.Burst != 20 {
+		t.Errorf("ip_limit: %+v", l)
+	}
+	if l := *c.Routes[0].RateLimit; l.Burst != 0 || l.Per.D() != time.Minute {
+		t.Errorf("rate_limit: %+v", l)
+	}
 }
 
 func TestInvalid(t *testing.T) {
@@ -78,6 +101,16 @@ func TestInvalid(t *testing.T) {
 		{"duration value", route(`,"timeout":"soon"`), "invalid duration"},
 		{"negative", `{"server":{"idle_timeout":"-1s"},` + route("")[1:], "idle_timeout: must be positive"},
 		{"header bytes", `{"server":{"max_header_bytes":10},` + route("")[1:], "max_header_bytes"},
+		{"home", `{"home":"lab.example",` + route("")[1:], `home: "lab.example"`},
+		{"algorithm", route(`,"rate_limit":{"algorithm":"gcra","rate":1}`), `algorithm "gcra"`},
+		{"no rate", `{"ip_limit":{},` + route("")[1:], "ip_limit: rate must be positive"},
+		{"window burst", route(`,"rate_limit":{"algorithm":"fixed_window","rate":5,"burst":10}`), "burst is only for"},
+		{"too fast", route(`,"rate_limit":{"rate":10,"per":"5ns"}`), "more than one per nanosecond"},
+		{"ratio", route(`,"breaker":{"failure_ratio":1.5}`), "failure_ratio"},
+		{"open times", route(`,"breaker":{"open_for":"1m","max_open_for":"30s"}`), "max_open_for is shorter"},
+		{"health path", route(`,"breaker":{"health_path":"healthz"}`), `health_path "healthz"`},
+		{"breaker clash", `{"listen":[":1"],"routes":[{"name":"a","hosts":["a"],"upstream":"http://u"},{"name":"b","hosts":["b"],"upstream":"http://u/","breaker":{"count_5xx":true}}]}`,
+			"breaker differs from that of another route to http://u"},
 	}
 	for _, c := range cases {
 		_, err := config.Parse(strings.NewReader(c.json))

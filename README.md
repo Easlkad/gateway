@@ -2,7 +2,7 @@
 
 Vitrindeki (lab.easlkad.live) bütün demoların önünde duran, Go ile yazılmış
 küçük bir reverse proxy. Rate limit [throttle](../throttle) kütüphanesinden
-geliyor (sonraki aşama).
+geliyor. Çöken bir backend'i circuit breaker izole ediyor.
 
 ## Çalıştırma
 
@@ -41,6 +41,28 @@ sayılır.
 | `routes[].max_body_bytes` | `1048576` | Aşılırsa `413` |
 | `routes[].methods` | `GET, HEAD` | Diğerleri `405` + `Allow` |
 | `routes[].max_conns` | `64` | Upstream'e en fazla bağlantı |
+| `home` | yok | Hata sayfalarındaki marka linki |
+| `ip_limit` | yok | İstemci adresi başına, bütün route'lar toplamında limit |
+| `routes[].rate_limit` | yok | İstemci adresi başına, bu route'ta limit |
+| `routes[].breaker.*` | açık | Aşağıya bakın |
+
+**Limit nesnesi:** `{"algorithm", "rate", "per", "burst"}`, yani `per`
+başına `rate` istek. `algorithm`: `token_bucket` (varsayılan),
+`leaky_bucket`, `fixed_window`, `sliding_window`, `sliding_log`. `per`
+varsayılanı `1s`. `burst` yalnız bucket algoritmalarında geçerlidir,
+varsayılanı `rate`.
+
+**Breaker nesnesi** (upstream başına, aynı upstream'i kullanan route'lar
+aynı ayarı vermek zorunda):
+
+| Alan | Varsayılan | Anlamı |
+|---|---|---|
+| `disabled` | `false` | |
+| `window`, `min_requests`, `failure_ratio` | `10s`, `10`, `0.5` | Pencerede en az `min_requests` sonuç varsa ve oranı kadarı hataysa açılır |
+| `open_for`, `max_open_for` | `15s`, `2m` | Açık kalma süresi. Her başarısız denemede ikiye katlanır |
+| `count_5xx` | `false` | Upstream'in kendi 5xx'leri de hata sayılsın mı |
+| `no_health_check` | `false` | |
+| `health_path`, `health_interval`, `health_failures` | `/healthz`, `5s`, `3` | Üst üste `health_failures` başarısız kontrol olursa açılır |
 
 **Eşleme:** istek hangi dinleyiciden geldiyse o dinleyicinin route'ları
 arasında `Host`'a bakılır. Host küçük harfe çevrilir, port ve sondaki nokta
@@ -67,6 +89,28 @@ demolar `Origin`'i onunla karşılaştırıyor.
 - Hata eşlemesi: upstream'e ulaşılamıyorsa `502`, zaman aşımı `504`, büyük
   gövde `413`, yavaş gövde `408`. Gateway'de panic olursa `500` döner,
   yanıt başlamışsa bağlantı kesilir.
+
+## Koruma
+
+- **Rate limit:** anahtar, `throttlehttp.ClientIP` ile çözülen istemci
+  adresidir (IPv6'da /64). Önce route limitine, sonra `ip_limit`'e bakılır.
+  Route'un reddettiği istek global hakkı harcamaz. `429` yanıtında,
+  reddeden limitin `RateLimit-Limit/Remaining/Reset` ve `Retry-After`
+  başlıkları olur. İzin verilen yanıtlara bu başlıklar eklenmez, böylece
+  demoların kendi limit başlıkları olduğu gibi geçer. Store bellek içidir.
+- **Circuit breaker:** closed → open → half-open. Varsayılan olarak yalnız
+  gateway'in yanıt alamadığı durumlar hata sayılır (bağlantı hatası, zaman
+  aşımı). Demolar bilerek 503 döndürüyor (relay'in bakım demosu, quorum ve
+  throttle "busy"), bunlar sağlık hakkında bir şey söylemez. İstemcinin
+  vazgeçtiği istekler ve gövde hataları sayılmaz. Açıkken istek upstream'e
+  hiç gitmez, `503` ve `Retry-After` döner. Süre dolunca half-open olur ve
+  sıradaki istek ya da sağlık kontrolü deneme yerine geçer. Başarılıysa
+  closed, başarısızsa süre ikiye katlanır. Sağlık kontrolünün kendi HTTP
+  istemcisi vardır, yoğun bir route onu bekletemez.
+- **Hata sayfaları:** `Accept` içinde `text/html` varsa showcase temalı bir
+  HTML sayfası döner (açık/koyu tema, CSP
+  `default-src 'none'; style-src 'sha256-…'`). Diğer istekler düz metin
+  alır. İkisinde de request ID ve varsa `Retry-After` yazar.
 
 ## Testler
 
