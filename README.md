@@ -16,6 +16,16 @@ seferde listelenir. SIGTERM gelince önce açık SSE akışları kapatılır,
 istemciler yeniden bağlanır. Sonra bekleyen istekler bitene kadar
 (`shutdown_timeout`) beklenir.
 
+## Vitrinde
+
+Gateway, showcase reposundaki `cmd/gateway/Dockerfile` ile build edilir
+(bu repo ve `../throttle` yan yana kopyalanır). Edge (prod'da Traefik,
+yerelde nginx) her isteği yalnız gateway'e gönderir. Config'ler showcase'in
+`deploy/` dizinindedir: `gateway.json` prod için Host'a göre, `gateway.local.json`
+yerel için porta göre yönlendirir. İkisi de build sırasında `-check` ile
+doğrulanır. Uçtan uca testler showcase'in `scripts/verify.sh` ve
+`scripts/check-gateway.mjs` dosyalarındadır.
+
 ## Config (JSON)
 
 Örnek: [`gateway.example.json`](gateway.example.json). Bilinmeyen alanlar hata

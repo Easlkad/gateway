@@ -1,7 +1,14 @@
 # NOTES — gateway
 
 ## Durum (2026-10-18)
-**Aşama 1, 2 ve 3 bitti.** Sıradaki: Aşama 4 (vitrin entegrasyonu: compose'da tüm demoların önüne almak, edge → gateway, `check-gateway.mjs` (temeli `scripts/check-panel.mjs`), site kartı/proje sayfası, deploy notu). Spec: `PROJECT.md`.
+**Aşama 1–4 bitti; proje yerelde tamam** (bitti kriteri sağlandı). Deploy kullanıcıda. Sıradaki proje: pulse (showcase ikinci grup). Spec: `PROJECT.md`.
+
+## Aşama 4 — ne var (ayrıntı + deploy notu: showcase `NOTES.md` → "gateway — bitti")
+- Kararlar (kullanıcı onayladı, hepsi öneri yönünde): iki config imajda (showcase `deploy/gateway.json` Host, `deploy/gateway.local.json` port; build'de `-check`, verify'da jq ile politika eşitliği); admin `:9087` yalnız lab ağında; gateway'de yalnız global IP limiti 20/sn burst 200 (+ panel limitleri), demolar kendi limitlerini korur; Cloudflare kuralları olduğu gibi.
+- Bu repoda kod değişikliği yok. Gateway showcase'te `cmd/gateway/Dockerfile` ile build edilir (gateway + throttle yan yana, `gateway.example.json` config testi için kopyalanır).
+- Edge (nginx/Traefik) → yalnız gateway → demolar. Demolar `X-Real-IP`'yi gateway'den okur.
+- Doğrulama: showcase tam `verify.sh` + altı tarayıcı testi gateway üzerinden geçti; verify'da jobradar durdurulunca gerçek breaker açılıp kapanıyor.
+- Toplam showcase bellek limiti 1760 MB.
 
 ## Aşama 3 — ne var
 - Kararlar (kullanıcı onayladı, hepsi öneri yönünde): `/metrics` elle yazılmış Prometheus metni (bağımlılık yok); panel 1 sn polling (SSE değil); kanarya süreç içi `RoundTripper` (ayrı container yok); config'te üst düzey `panel` bloğu.
