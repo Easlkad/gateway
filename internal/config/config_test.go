@@ -70,6 +70,41 @@ func TestLimitDefaults(t *testing.T) {
 	}
 }
 
+func TestPanelDefaults(t *testing.T) {
+	c, err := config.Parse(strings.NewReader(`{"listen":[":8080"],"routes":[{"name":"a","hosts":["a"],"upstream":"http://a"}],
+		"panel":{"hosts":["Gateway.Example"],"canary":{"breaker":{"open_for":"3s"}}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := c.Panel
+	if strings.Join(p.Listen, ",") != ":8080" || p.Hosts[0] != "gateway.example" {
+		t.Errorf("panel: %+v", p)
+	}
+	if l := *p.EchoLimit; l.Algorithm != "token_bucket" || l.Rate != 1 || l.Burst != 5 || l.Per.D() != time.Second {
+		t.Errorf("echo_limit: %+v", l)
+	}
+	if l := *p.RateLimit; l.Rate != 5 || l.Burst != 30 {
+		t.Errorf("rate_limit: %+v", l)
+	}
+	cn := p.Canary
+	b := cn.Breaker
+	if cn.BreakFor.D() != 20*time.Second || cn.Cooldown.D() != time.Minute || cn.RateLimit.Burst != 10 ||
+		b.OpenFor.D() != 3*time.Second || b.MaxOpenFor.D() != 10*time.Second || b.MinRequests != 4 ||
+		b.HealthInterval.D() != 2*time.Second || b.HealthFailures != 2 || b.Window.D() != 10*time.Second || b.HealthPath != "/healthz" {
+		t.Errorf("canary: %+v", cn)
+	}
+	page, echo, canary := p.Routes()
+	if page.Name != "panel" || strings.Join(page.Methods, ",") != "GET,HEAD,POST" || !page.Breaker.Disabled || page.RateLimit != p.RateLimit {
+		t.Errorf("page route: %+v", page)
+	}
+	if echo.Name != "echo" || strings.Join(echo.Methods, ",") != "GET,HEAD" || echo.RateLimit != p.EchoLimit || echo.Hosts[0] != "gateway.example" {
+		t.Errorf("echo route: %+v", echo)
+	}
+	if canary.Name != "canary" || canary.Breaker != b || canary.UpstreamURL.String() != "http://canary.internal" || canary.Timeout.D() != 5*time.Second {
+		t.Errorf("canary route: %+v", canary)
+	}
+}
+
 func TestInvalid(t *testing.T) {
 	route := func(extra string) string {
 		return `{"routes":[{"name":"a","listen":[":8080"],"upstream":"http://a:80"` + extra + `}]}`
@@ -111,6 +146,17 @@ func TestInvalid(t *testing.T) {
 		{"health path", route(`,"breaker":{"health_path":"healthz"}`), `health_path "healthz"`},
 		{"breaker clash", `{"listen":[":1"],"routes":[{"name":"a","hosts":["a"],"upstream":"http://u"},{"name":"b","hosts":["b"],"upstream":"http://u/","breaker":{"count_5xx":true}}]}`,
 			"breaker differs from that of another route to http://u"},
+		{"panel name", `{"listen":[":1"],"panel":{"hosts":["g"]},"routes":[{"name":"echo","hosts":["a"],"upstream":"http://a"}]}`,
+			`route "echo": the name is taken by the panel`},
+		{"panel host", `{"listen":[":1"],"panel":{"hosts":["A"]},"routes":[{"name":"a","hosts":["a"],"upstream":"http://a"}]}`,
+			"panel: host a on :1 already belongs to route \"a\""},
+		{"panel catch-all", `{"listen":[":1"],"panel":{},"routes":[{"name":"a","upstream":"http://a"}]}`, "panel: route \"a\" already takes every host"},
+		{"panel admin", `{"admin":":9","panel":{"listen":[":9"]},` + route(`,"hosts":["a"]`)[1:], `panel: listen ":9" is the admin address`},
+		{"echo limit", `{"panel":{"echo_limit":{"rate":-1}},` + route(`,"hosts":["a"]`)[1:], "panel.echo_limit: rate must be positive"},
+		{"canary breaker off", `{"panel":{"canary":{"breaker":{"disabled":true}}},` + route(`,"hosts":["a"]`)[1:], "cannot be disabled"},
+		{"canary breaker", `{"panel":{"canary":{"breaker":{"failure_ratio":2}}},` + route(`,"hosts":["a"]`)[1:], "panel.canary: breaker.failure_ratio"},
+		{"canary cooldown", `{"panel":{"canary":{"break_for":"1m","cooldown":"30s"}},` + route(`,"hosts":["a"]`)[1:], "cooldown: is shorter than break_for"},
+		{"panel field", `{"panel":{"echo":{}},` + route("")[1:], `unknown field "echo"`},
 	}
 	for _, c := range cases {
 		_, err := config.Parse(strings.NewReader(c.json))

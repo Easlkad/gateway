@@ -19,6 +19,7 @@ import (
 	"github.com/Easlkad/gateway/internal/breaker"
 	"github.com/Easlkad/gateway/internal/config"
 	"github.com/Easlkad/gateway/internal/limit"
+	"github.com/Easlkad/gateway/internal/obs"
 	"github.com/Easlkad/throttle"
 )
 
@@ -32,12 +33,17 @@ type route struct {
 	limit     *limit.Policy    // nil for none
 	breaker   *breaker.Breaker // nil when disabled
 	count5xx  bool
-	transport *http.Transport
+	transport *http.Transport // nil when the route has no network upstream
 	proxy     *httputil.ReverseProxy
+	stats     *obs.Route
+	// local answers in place of the upstream (the panel's own routes).
+	local http.Handler
+	// paths are built-in routes under this one, by exact path.
+	paths map[string]*route
 }
 
-func (g *Gateway) newRoute(c config.Route) *route {
-	up := g.upstream(c)
+// newRoute builds a route to up; with no upstream, local must be set.
+func (g *Gateway) newRoute(c config.Route, up *upstream, builtin bool) *route {
 	rt := &route{
 		g:        g,
 		name:     c.Name,
@@ -45,11 +51,19 @@ func (g *Gateway) newRoute(c config.Route) *route {
 		methods:  c.Methods,
 		allow:    strings.Join(c.Methods, ", "),
 		maxBody:  c.MaxBodyBytes,
-		breaker:  up.breaker,
 		count5xx: c.Breaker.Count5xx,
 	}
+	var state func() string
+	if up != nil && up.breaker != nil {
+		rt.breaker = up.breaker
+		state = func() string { return up.breaker.State().String() }
+	}
+	rt.stats = g.obs.Route(c.Name, builtin, state)
 	if c.RateLimit != nil {
 		rt.limit = &limit.Policy{Name: "route", Limiter: limit.New(*c.RateLimit, throttle.WithClock(g.clock))}
+	}
+	if up == nil {
+		return rt
 	}
 	rt.transport = &http.Transport{
 		DialContext:           (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
@@ -82,7 +96,15 @@ type exchange struct {
 
 type exchangeKey struct{}
 
-func (rt *route) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+// sub returns the built-in route for a path under rt, or nil.
+func (rt *route) sub(path string) *route {
+	if rt == nil {
+		return nil
+	}
+	return rt.paths[path]
+}
+
+func (rt *route) serve(w *responseWriter, r *http.Request) {
 	if !slices.Contains(rt.methods, r.Method) {
 		w.Header().Set("Allow", rt.allow)
 		rt.g.fail(w, r, http.StatusMethodNotAllowed, "This method is not allowed here.")
@@ -96,6 +118,7 @@ func (rt *route) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// client's allowance over all routes.
 	d := limit.Check(r.Context(), rt.g.limitKey(r), rt.limit, rt.g.ipLimit)
 	if d.Denied != nil {
+		w.limit = d.Denied.Name
 		d.SetHeaders(w.Header())
 		rt.g.fail(w, r, http.StatusTooManyRequests, "You are sending requests faster than this service accepts.")
 		return
@@ -103,11 +126,21 @@ func (rt *route) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if d.Wait > 0 && !sleep(r.Context(), d.Wait) {
 		return // the client is gone
 	}
+	if rt.local != nil {
+		// No upstream sets limit headers of its own here, so the gateway's
+		// can go on every answer, and visitors can watch them count down.
+		if rt.limit != nil {
+			d.SetHeaders(w.Header())
+		}
+		rt.local.ServeHTTP(w, r)
+		return
+	}
 	done := func(breaker.Outcome) {}
 	if rt.breaker != nil {
 		var retry time.Duration
 		var ok bool
 		if done, retry, ok = rt.breaker.Allow(); !ok {
+			w.breakerOpen = true
 			w.Header().Set("Retry-After", limit.Seconds(retry))
 			rt.g.fail(w, r, http.StatusServiceUnavailable, "This service failed several times in a row, so the gateway is giving it a moment to recover.")
 			return

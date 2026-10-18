@@ -24,7 +24,7 @@ import (
 type Config struct {
 	// Listen is where routes without their own Listen are served.
 	Listen []string `json:"listen"`
-	// Admin serves /healthz (and later /metrics). It is never a route listener.
+	// Admin serves /healthz and /metrics. It is never a route listener.
 	Admin string `json:"admin"`
 	// TrustedProxies are the networks whose ClientIPHeader and X-Forwarded-*
 	// headers are believed. Without them every peer is the client.
@@ -42,6 +42,8 @@ type Config struct {
 	IPLimit *Limit  `json:"ip_limit"`
 	Server  Server  `json:"server"`
 	Routes  []Route `json:"routes"`
+	// Panel is the gateway's own live traffic page; nil for none.
+	Panel *Panel `json:"panel"`
 
 	// Trusted is TrustedProxies parsed.
 	Trusted []netip.Prefix `json:"-"`
@@ -80,6 +82,49 @@ type Route struct {
 	// UpstreamURL is Upstream parsed.
 	UpstreamURL *url.URL `json:"-"`
 }
+
+// Panel is the live traffic page, served by the gateway itself on its own
+// host. Two built-in routes sit under it: /demo/echo, limited tightly so a
+// visitor can run into a 429 of their own, and /demo/canary, an upstream
+// inside the gateway that visitors can break to watch its breaker open and
+// close again. None of them reach a real demo.
+type Panel struct {
+	Listen []string `json:"listen"` // default Config.Listen
+	Hosts  []string `json:"hosts"`  // empty for every host on Listen
+	// RateLimit covers the page and its polling. Default 5/s, burst 30.
+	RateLimit *Limit `json:"rate_limit"`
+	// EchoLimit is the limit visitors try out. Default 1/s, burst 5.
+	EchoLimit *Limit `json:"echo_limit"`
+	Canary    Canary `json:"canary"`
+
+	routes [3]Route // page, echo, canary; built by defaults
+}
+
+// Canary is the upstream visitors may break.
+type Canary struct {
+	// BreakFor is how long a break lasts. Default 20s.
+	BreakFor Duration `json:"break_for"`
+	// Cooldown is the least time between two breaks, over all visitors
+	// together. Default 60s.
+	Cooldown Duration `json:"cooldown"`
+	// RateLimit is per visitor. Default 2/s, burst 10.
+	RateLimit *Limit `json:"rate_limit"`
+	// Breaker defaults to a fast one, so a visit shows a whole cycle:
+	// window 10s, min_requests 4, open_for 5s, max_open_for 10s, health
+	// checks every 2s, 2 failed in a row trip it.
+	Breaker Breaker `json:"breaker"`
+}
+
+// Built-in route names, reserved when there is a panel.
+const (
+	PanelRoute  = "panel"
+	EchoRoute   = "echo"
+	CanaryRoute = "canary"
+)
+
+// Routes returns the panel's built-in routes with every default filled in.
+// The canary's upstream is a placeholder: the gateway serves it in-process.
+func (p *Panel) Routes() (page, echo, canary Route) { return p.routes[0], p.routes[1], p.routes[2] }
 
 // Algorithms are the rate limiting algorithms of the throttle library.
 var Algorithms = []string{"token_bucket", "leaky_bucket", "fixed_window", "sliding_window", "sliding_log"}
@@ -179,12 +224,13 @@ func Parse(r io.Reader) (*Config, error) {
 	return &c, nil
 }
 
-func (c *Config) defaults() {
-	def := func(d *Duration, v time.Duration) {
-		if *d == 0 {
-			*d = Duration(v)
-		}
+func def(d *Duration, v time.Duration) {
+	if *d == 0 {
+		*d = Duration(v)
 	}
+}
+
+func (c *Config) defaults() {
 	def(&c.Server.ReadHeaderTimeout, 5*time.Second)
 	def(&c.Server.BodyReadTimeout, 15*time.Second)
 	def(&c.Server.IdleTimeout, 60*time.Second)
@@ -197,42 +243,93 @@ func (c *Config) defaults() {
 	}
 	c.IPLimit.defaults()
 	for i := range c.Routes {
-		r := &c.Routes[i]
-		if len(r.Listen) == 0 {
-			r.Listen = c.Listen
-		}
-		def(&r.Timeout, 30*time.Second)
-		if r.MaxBodyBytes == 0 {
-			r.MaxBodyBytes = 1 << 20
-		}
-		if len(r.Methods) == 0 {
-			r.Methods = []string{"GET", "HEAD"}
-		}
-		if r.MaxConns == 0 {
-			r.MaxConns = 64
-		}
-		for j, h := range r.Hosts {
-			r.Hosts[j] = strings.ToLower(h)
-		}
-		r.RateLimit.defaults()
-		b := &r.Breaker
-		def(&b.Window, 10*time.Second)
-		def(&b.OpenFor, 15*time.Second)
-		def(&b.MaxOpenFor, 2*time.Minute)
-		def(&b.HealthInterval, 5*time.Second)
-		if b.MinRequests == 0 {
-			b.MinRequests = 10
-		}
-		if b.FailureRatio == 0 {
-			b.FailureRatio = 0.5
-		}
-		if b.HealthPath == "" {
-			b.HealthPath = "/healthz"
-		}
-		if b.HealthFailures == 0 {
-			b.HealthFailures = 3
-		}
+		c.Routes[i].defaults(c.Listen)
 	}
+	if c.Panel != nil {
+		c.Panel.defaults(c.Listen)
+	}
+}
+
+func (r *Route) defaults(listen []string) {
+	if len(r.Listen) == 0 {
+		r.Listen = listen
+	}
+	def(&r.Timeout, 30*time.Second)
+	if r.MaxBodyBytes == 0 {
+		r.MaxBodyBytes = 1 << 20
+	}
+	if len(r.Methods) == 0 {
+		r.Methods = []string{"GET", "HEAD"}
+	}
+	if r.MaxConns == 0 {
+		r.MaxConns = 64
+	}
+	for j, h := range r.Hosts {
+		r.Hosts[j] = strings.ToLower(h)
+	}
+	r.RateLimit.defaults()
+	b := &r.Breaker
+	def(&b.Window, 10*time.Second)
+	def(&b.OpenFor, 15*time.Second)
+	def(&b.MaxOpenFor, 2*time.Minute)
+	def(&b.HealthInterval, 5*time.Second)
+	if b.MinRequests == 0 {
+		b.MinRequests = 10
+	}
+	if b.FailureRatio == 0 {
+		b.FailureRatio = 0.5
+	}
+	if b.HealthPath == "" {
+		b.HealthPath = "/healthz"
+	}
+	if b.HealthFailures == 0 {
+		b.HealthFailures = 3
+	}
+}
+
+func (p *Panel) defaults(listen []string) {
+	if len(p.Listen) == 0 {
+		p.Listen = listen
+	}
+	for j, h := range p.Hosts {
+		p.Hosts[j] = strings.ToLower(h)
+	}
+	limit := func(l **Limit, rate, burst int) {
+		if *l == nil {
+			*l = &Limit{Rate: rate, Burst: burst}
+		}
+		(*l).defaults()
+	}
+	limit(&p.RateLimit, 5, 30)
+	limit(&p.EchoLimit, 1, 5)
+	cn := &p.Canary
+	limit(&cn.RateLimit, 2, 10)
+	def(&cn.BreakFor, 20*time.Second)
+	def(&cn.Cooldown, time.Minute)
+	b := &cn.Breaker
+	def(&b.OpenFor, 5*time.Second)
+	def(&b.MaxOpenFor, 10*time.Second)
+	def(&b.HealthInterval, 2*time.Second)
+	if b.MinRequests == 0 {
+		b.MinRequests = 4
+	}
+	if b.HealthFailures == 0 {
+		b.HealthFailures = 2
+	}
+
+	off := Breaker{Disabled: true}
+	p.routes = [3]Route{
+		{Name: PanelRoute, Hosts: p.Hosts, Methods: []string{"GET", "HEAD", "POST"}, MaxBodyBytes: 4 << 10,
+			RateLimit: p.RateLimit, Breaker: off},
+		{Name: EchoRoute, Hosts: p.Hosts, MaxBodyBytes: 1 << 10, RateLimit: p.EchoLimit, Breaker: off},
+		{Name: CanaryRoute, Hosts: p.Hosts, Upstream: "http://canary.internal", Timeout: Duration(5 * time.Second),
+			MaxBodyBytes: 1 << 10, MaxConns: 16, RateLimit: cn.RateLimit, Breaker: cn.Breaker},
+	}
+	for i := range p.routes {
+		p.routes[i].defaults(p.Listen)
+	}
+	p.routes[2].UpstreamURL, _ = parseUpstream(p.routes[2].Upstream)
+	cn.Breaker = p.routes[2].Breaker
 }
 
 func (l *Limit) defaults() {
@@ -370,6 +467,41 @@ func (c *Config) validate() error {
 	// Per listener: which route owns each host, and the catch-all route.
 	owner := map[string]map[string]string{}
 	catchAll := map[string]string{}
+	claim := func(at string, listen, hosts []string) {
+		if len(listen) == 0 {
+			bad("%s: no listener: set listen on the route or at the top level", at)
+		}
+		for _, h := range hosts {
+			if !ValidHost(h) {
+				bad("%s: host %q is not a hostname or IP without a port", at, h)
+			}
+		}
+		for _, l := range listen {
+			if !validAddr(l) {
+				bad("%s: listen %q is not host:port", at, l)
+				continue
+			}
+			if l == c.Admin {
+				bad("%s: listen %q is the admin address", at, l)
+			}
+			if len(hosts) == 0 {
+				if other, ok := catchAll[l]; ok {
+					bad("%s: %s already takes every host on %s", at, other, l)
+				}
+				catchAll[l] = at
+				continue
+			}
+			if owner[l] == nil {
+				owner[l] = map[string]string{}
+			}
+			for _, h := range hosts {
+				if other, ok := owner[l][h]; ok && other != at {
+					bad("%s: host %s on %s already belongs to %s", at, h, l, other)
+				}
+				owner[l][h] = at
+			}
+		}
+	}
 	// The breaker config of each upstream, from the first route using it.
 	breakers := map[string]Breaker{}
 	for i := range c.Routes {
@@ -416,38 +548,29 @@ func (c *Config) validate() error {
 			}
 		}
 
-		if len(r.Listen) == 0 {
-			bad("%s: no listener: set listen on the route or at the top level", at)
-		}
-		for _, h := range r.Hosts {
-			if !ValidHost(h) {
-				bad("%s: host %q is not a hostname or IP without a port", at, h)
+		claim(at, r.Listen, r.Hosts)
+	}
+
+	if p := c.Panel; p != nil {
+		for _, n := range []string{PanelRoute, EchoRoute, CanaryRoute} {
+			if names[n] {
+				bad("route %q: the name is taken by the panel", n)
 			}
 		}
-		for _, l := range r.Listen {
-			if !validAddr(l) {
-				bad("%s: listen %q is not host:port", at, l)
-				continue
-			}
-			if l == c.Admin {
-				bad("%s: listen %q is the admin address", at, l)
-			}
-			if len(r.Hosts) == 0 {
-				if other, ok := catchAll[l]; ok {
-					bad("%s: %s already takes every host on %s", at, other, l)
-				}
-				catchAll[l] = at
-				continue
-			}
-			if owner[l] == nil {
-				owner[l] = map[string]string{}
-			}
-			for _, h := range r.Hosts {
-				if other, ok := owner[l][h]; ok && other != at {
-					bad("%s: host %s on %s already belongs to %s", at, h, l, other)
-				}
-				owner[l][h] = at
-			}
+		claim("panel", p.Listen, p.Hosts)
+		p.RateLimit.validate("panel.rate_limit", bad)
+		p.EchoLimit.validate("panel.echo_limit", bad)
+		cn := p.Canary
+		cn.RateLimit.validate("panel.canary.rate_limit", bad)
+		if cn.Breaker.Disabled {
+			bad("panel.canary.breaker: the canary is there to show its breaker; it cannot be disabled")
+		}
+		cn.Breaker.validate("panel.canary", bad)
+		switch {
+		case cn.BreakFor <= 0:
+			bad("panel.canary.break_for: must be positive")
+		case cn.Cooldown < cn.BreakFor:
+			bad("panel.canary.cooldown: is shorter than break_for")
 		}
 	}
 	return errors.Join(errs...)

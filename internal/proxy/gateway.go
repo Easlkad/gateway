@@ -5,6 +5,7 @@ package proxy
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -15,8 +16,11 @@ import (
 	"time"
 
 	"github.com/Easlkad/gateway/internal/breaker"
+	"github.com/Easlkad/gateway/internal/canary"
 	"github.com/Easlkad/gateway/internal/config"
 	"github.com/Easlkad/gateway/internal/limit"
+	"github.com/Easlkad/gateway/internal/obs"
+	"github.com/Easlkad/gateway/internal/web"
 	"github.com/Easlkad/throttle"
 	"github.com/Easlkad/throttle/throttlehttp"
 )
@@ -25,6 +29,7 @@ import (
 type Gateway struct {
 	log         *slog.Logger
 	clock       throttle.Clock
+	obs         *obs.Observer
 	routes      []*route
 	listeners   map[string]*router
 	upstreams   map[string]*upstream // by upstream URL
@@ -56,7 +61,7 @@ type router struct {
 }
 
 // New builds the gateway for a validated config and starts the health
-// checks of its upstreams; Close stops them.
+// checks of its upstreams; Close stops them. Requests are logged to log.
 func New(c *config.Config, log *slog.Logger, opts ...Option) *Gateway {
 	g := &Gateway{
 		log:         log,
@@ -74,6 +79,7 @@ func New(c *config.Config, log *slog.Logger, opts ...Option) *Gateway {
 	for _, opt := range opts {
 		opt(g)
 	}
+	g.obs = obs.New(log, g.clock)
 	if c.IPLimit != nil {
 		g.ipLimit = &limit.Policy{Name: "ip", Limiter: limit.New(*c.IPLimit, throttle.WithClock(g.clock))}
 	}
@@ -83,21 +89,10 @@ func New(c *config.Config, log *slog.Logger, opts ...Option) *Gateway {
 		}
 	}
 	for _, rc := range c.Routes {
-		rt := g.newRoute(rc)
-		g.routes = append(g.routes, rt)
-		for _, l := range rc.Listen {
-			lr := g.listeners[l]
-			if lr == nil {
-				lr = &router{hosts: map[string]*route{}}
-				g.listeners[l] = lr
-			}
-			if len(rc.Hosts) == 0 {
-				lr.any = rt
-			}
-			for _, h := range rc.Hosts {
-				lr.hosts[h] = rt
-			}
-		}
+		g.addRoute(rc, g.newRoute(rc, g.upstream(rc), false))
+	}
+	if p := c.Panel; p != nil {
+		g.addPanel(p)
 	}
 	for _, u := range g.upstreams {
 		if u.breaker != nil && !u.cfg.NoHealthCheck {
@@ -107,11 +102,70 @@ func New(c *config.Config, log *slog.Logger, opts ...Option) *Gateway {
 	return g
 }
 
+func (g *Gateway) addRoute(rc config.Route, rt *route) {
+	g.routes = append(g.routes, rt)
+	for _, l := range rc.Listen {
+		lr := g.listeners[l]
+		if lr == nil {
+			lr = &router{hosts: map[string]*route{}}
+			g.listeners[l] = lr
+		}
+		if len(rc.Hosts) == 0 {
+			lr.any = rt
+		}
+		for _, h := range rc.Hosts {
+			lr.hosts[h] = rt
+		}
+	}
+}
+
+// addPanel adds the live traffic page and its two built-in routes, which
+// it hands /demo/echo and /demo/canary to.
+func (g *Gateway) addPanel(p *config.Panel) {
+	pc, ec, cc := p.Routes()
+	cn := canary.New(g.clock, p.Canary.BreakFor.D(), p.Canary.Cooldown.D())
+	// The canary is not keyed by URL: no route can share its breaker.
+	up := g.newUpstream(cc, cn)
+	g.upstreams["canary"] = up
+	page := g.newRoute(pc, nil, true)
+	echo := g.newRoute(ec, nil, true)
+	echo.local = http.HandlerFunc(serveEcho)
+	canaryRt := g.newRoute(cc, up, true)
+	canaryRt.proxy.Transport = cn
+	canaryRt.transport = nil
+	page.local = web.New(web.Options{
+		Panel:    p,
+		Observer: g.obs,
+		Canary:   cn,
+		Home:     g.home,
+		NotFound: func(w http.ResponseWriter, r *http.Request) {
+			g.fail(w, r, http.StatusNotFound, "Nothing is served under this address.")
+		},
+	})
+	page.paths = map[string]*route{"/demo/echo": echo, "/demo/canary": canaryRt}
+	g.addRoute(pc, page)
+	g.routes = append(g.routes, echo, canaryRt)
+}
+
+// serveEcho answers the panel's "try it yourself" requests.
+func serveEcho(w http.ResponseWriter, r *http.Request) {
+	h := w.Header()
+	h.Set("Content-Type", "application/json")
+	h.Set("Cache-Control", "no-store")
+	fmt.Fprintf(w, "{\"ok\":true,\"request_id\":%q}\n", RequestID(r.Context()))
+}
+
+// Observer returns what the gateway records about its traffic; its
+// Metrics belong on the admin listener.
+func (g *Gateway) Observer() *obs.Observer { return g.obs }
+
 // upstream is a backend and its breaker, shared by the routes to it.
 type upstream struct {
-	url     string
-	cfg     config.Breaker
-	breaker *breaker.Breaker // nil when disabled
+	name      string // the first route to it
+	url       string
+	cfg       config.Breaker
+	breaker   *breaker.Breaker  // nil when disabled
+	transport http.RoundTripper // for health checks; nil for a fresh one
 }
 
 func (g *Gateway) upstream(c config.Route) *upstream {
@@ -119,7 +173,13 @@ func (g *Gateway) upstream(c config.Route) *upstream {
 	if u := g.upstreams[key]; u != nil {
 		return u
 	}
-	u := &upstream{url: key, cfg: c.Breaker}
+	u := g.newUpstream(c, nil)
+	g.upstreams[key] = u
+	return u
+}
+
+func (g *Gateway) newUpstream(c config.Route, transport http.RoundTripper) *upstream {
+	u := &upstream{name: c.Name, url: c.UpstreamURL.String(), cfg: c.Breaker, transport: transport}
 	if !c.Breaker.Disabled {
 		b := c.Breaker
 		u.breaker = breaker.New(breaker.Config{
@@ -131,9 +191,9 @@ func (g *Gateway) upstream(c config.Route) *upstream {
 			HealthFailures: b.HealthFailures,
 		}, g.clock, func(from, to breaker.State) {
 			g.log.Info("breaker", "upstream", c.UpstreamURL.Host, "from", from.String(), "to", to.String())
+			g.obs.BreakerChange(u.name, from.String(), to.String())
 		})
 	}
-	g.upstreams[key] = u
 	return u
 }
 
@@ -141,9 +201,13 @@ func (g *Gateway) upstream(c config.Route) *upstream {
 // It has a client of its own, so a busy route cannot crowd its checks out.
 func (g *Gateway) checkHealth(u *upstream) {
 	interval := u.cfg.HealthInterval.D()
+	transport := u.transport
+	if transport == nil {
+		transport = &http.Transport{MaxConnsPerHost: 1, DisableCompression: true}
+	}
 	client := &http.Client{
 		Timeout:   min(interval, 5*time.Second),
-		Transport: &http.Transport{MaxConnsPerHost: 1, DisableCompression: true},
+		Transport: transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
@@ -186,6 +250,7 @@ func (g *Gateway) Handler(listen string) http.Handler {
 		return nil
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
 		id := r.Header.Get("X-Request-ID")
 		if !validRequestID(id) {
 			id = newRequestID()
@@ -194,21 +259,66 @@ func (g *Gateway) Handler(listen string) http.Handler {
 		r = r.WithContext(context.WithValue(r.Context(), requestIDKey{}, id))
 
 		rw := &responseWriter{ResponseWriter: w}
+		rt := lr.lookup(r)
+		if rt != nil {
+			rt.stats.Begin()
+		}
+		defer g.observe(rw, r, rt, start)
 		defer g.recover(rw, r)
-		rt := lr.lookup(r.Host)
 		if rt == nil {
 			g.fail(rw, r, http.StatusNotFound, "Nothing is served under this address.")
 			return
 		}
-		rt.ServeHTTP(rw, r)
+		rt.serve(rw, r)
 	})
 }
 
-func (lr *router) lookup(host string) *route {
-	if rt, ok := lr.hosts[normalizeHost(host)]; ok {
-		return rt
+// lookup picks the route by host, then the built-in route the path may
+// name under it.
+func (lr *router) lookup(r *http.Request) *route {
+	rt, ok := lr.hosts[normalizeHost(r.Host)]
+	if !ok {
+		rt = lr.any
 	}
-	return lr.any
+	if sub := rt.sub(r.URL.Path); sub != nil {
+		return sub
+	}
+	return rt
+}
+
+// observe records a finished request; it runs after recover, so a panic's
+// 500 is what gets counted.
+func (g *Gateway) observe(w *responseWriter, r *http.Request, rt *route, start time.Time) {
+	d := time.Since(start)
+	status := w.status
+	if status == 0 {
+		// Nothing was written: net/http sends a 200 for that, unless the
+		// client is already gone (499, as nginx calls it).
+		status = http.StatusOK
+		if r.Context().Err() != nil {
+			status = 499
+		}
+	}
+	ttfb := d
+	if !w.wroteAt.IsZero() {
+		ttfb = w.wroteAt.Sub(start)
+	}
+	e := obs.Entry{
+		Method:    r.Method,
+		Path:      r.URL.EscapedPath(),
+		Status:    status,
+		Duration:  d,
+		TTFB:      ttfb,
+		Bytes:     w.bytes,
+		RequestID: RequestID(r.Context()),
+		Client:    g.limitKey(r),
+		Limit:     w.limit,
+		Breaker:   w.breakerOpen,
+	}
+	if rt != nil {
+		e.Route = rt.stats
+	}
+	g.obs.Record(e)
 }
 
 // recover turns a panic into a 500, or drops the connection when the
@@ -239,7 +349,9 @@ func (g *Gateway) Close() {
 	g.stopOnce.Do(func() { close(g.stop) })
 	g.health.Wait()
 	for _, rt := range g.routes {
-		rt.transport.CloseIdleConnections()
+		if rt.transport != nil {
+			rt.transport.CloseIdleConnections()
+		}
 	}
 }
 

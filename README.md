@@ -24,7 +24,7 @@ sayılır.
 | Alan | Varsayılan | Anlamı |
 |---|---|---|
 | `listen` | — | Kendi `listen`'ı olmayan route'ların dinlendiği adresler |
-| `admin` | kapalı | `/healthz` (ileride `/metrics`). Hiçbir zaman route dinleyicisi olamaz |
+| `admin` | kapalı | `/healthz` ve `/metrics`. Hiçbir zaman route dinleyicisi olamaz |
 | `trusted_proxies` | yok | Başlıklarına güvenilen ağlar (CIDR). Yoksa her bağlantının karşı tarafı istemcidir |
 | `client_ip_header` | yok | Güvenilir proxy'nin istemci adresini koyduğu başlık (`X-Real-IP`, `CF-Connecting-IP`) |
 | `upstream_ip_header` | `X-Real-IP` | Gateway'in istemci adresini upstream'e ilettiği başlık |
@@ -45,6 +45,7 @@ sayılır.
 | `ip_limit` | yok | İstemci adresi başına, bütün route'lar toplamında limit |
 | `routes[].rate_limit` | yok | İstemci adresi başına, bu route'ta limit |
 | `routes[].breaker.*` | açık | Aşağıya bakın |
+| `panel` | yok | Canlı trafik paneli, aşağıya bakın |
 
 **Limit nesnesi:** `{"algorithm", "rate", "per", "burst"}`, yani `per`
 başına `rate` istek. `algorithm`: `token_bucket` (varsayılan),
@@ -112,13 +113,78 @@ demolar `Origin`'i onunla karşılaştırıyor.
   `default-src 'none'; style-src 'sha256-…'`). Diğer istekler düz metin
   alır. İkisinde de request ID ve varsa `Retry-After` yazar.
 
+## Gözlem
+
+- **Access log:** her istek için stdout'a bir JSON satırı (`msg: "request"`):
+  `route` (route yoksa `-`), `method`, `path`, `status`, `dur_ms`,
+  `ttfb_ms`, `bytes`, `request_id`, `client`, ve reddedildiyse `limit`
+  (`route`/`ip`) ya da `breaker: "open"`. `path` query'siz bir şablondur:
+  sayılar, rakam içeren uzun hex/UUID'ler ve 32 bayttan uzun parçalar
+  `:id` olur. **IP yazılmaz:** `client`, limit anahtarının HMAC-SHA256'sının
+  ilk 8 baytıdır. Anahtar yalnız bellekte durur ve her UTC gününde
+  yenilenir: aynı gün aynı istemcinin istekleri birbirine bağlanabilir,
+  ama adres geri çıkarılamaz ve günler birbirine bağlanamaz. İstemci
+  bağlantıyı yanıt gitmeden keserse status `499` yazılır.
+- **`/metrics`** (yalnız admin portu, Prometheus metin formatı, bağımlılık
+  yok): `gateway_requests_total{route,code}`,
+  `gateway_rate_limited_total{route,policy}`,
+  `gateway_breaker_rejected_total`, `gateway_response_bytes_total`,
+  `gateway_requests_in_flight`, `gateway_request_duration_seconds`
+  (histogram), `gateway_breaker_state{route,state}`,
+  `gateway_unrouted_requests_total`, `go_goroutines`.
+- **Gecikme:** yanıt başlıklarına kadar geçen süredir (TTFB), böylece uzun
+  bir SSE akışı yavaş sayılmaz. Limit ve breaker retleri ölçülmez, yoksa
+  upstream'in gecikmesini gizlerlerdi. Panelin p50/p95'i aynı histogram
+  kovalarından okunur (kova içinde doğrusal).
+- **Geçmiş:** route başına 300 saniyelik halka tampon. Her saniyede türlerine
+  göre sayılar (yanıtlandı, 4xx, 5xx, limit, breaker) ve histogram tutulur.
+
+## Panel
+
+`panel` verilirse gateway kendi sayfasını sunar (prod'da
+`gateway.easlkad.live`, yerelde `:8087`). Sayfa, gateway'in bir route'u
+olarak sunulur, yani kendi rate limit'i vardır ve kendisi de sayılır.
+Ayrıca iki yerleşik route vardır. Bunlar yalnız panelin host'unda ve tam
+yolla eşleşir:
+
+- `/demo/echo`: sıkı limitli bir yanıt (`echo_limit`). Ziyaretçi patlama
+  gönderir ve kendi 429'unu görür. Gateway'in kendi verdiği yanıtlarda
+  `RateLimit-*` başlıkları izinli yanıtlarda da vardır, sayaç azalırken
+  izlenebilir.
+- `/demo/canary`: gateway içinde, ağ portu olmayan bir upstream
+  (`http.RoundTripper`). İstekler ve sağlık kontrolleri gerçek proxy ve
+  breaker yolundan geçer. `POST /demo/canary/break` onu `break_for`
+  boyunca bozar (yalnız aynı origin'den). Bütün ziyaretçiler için bir
+  sonraki bozma `cooldown` sonra mümkündür. Gerçek demolar etkilenmez.
+
+| Alan | Varsayılan | Anlamı |
+|---|---|---|
+| `panel.listen`, `panel.hosts` | `listen`, hepsi | Route'larla aynı sahiplik kuralları |
+| `panel.rate_limit` | 5/s, burst 30 | Sayfa ve 1 sn'lik polling |
+| `panel.echo_limit` | 1/s, burst 5 | Ziyaretçinin denediği limit |
+| `panel.canary.break_for`, `cooldown` | `20s`, `60s` | |
+| `panel.canary.rate_limit` | 2/s, burst 10 | |
+| `panel.canary.breaker` | window `10s`, min 4, open `5s`→`10s`, sağlık `2s`×2 | Ziyaret içinde bütün döngü görünsün diye hızlı. Kapatılamaz |
+
+`panel`, `echo` ve `canary` adları panel varken route'lara verilemez.
+Sayfa `GET /api/stats?since=<unix sn>` ile saniyede bir yalnız yeni
+saniyeleri çeker. Sayfa: `html/template` + vanilla JS + canvas, CSP
+`script-src 'self'`.
+
 ## Testler
 
 ```sh
 go test ./...
 go test -run '^$' -fuzz FuzzHandler ./internal/proxy        # uçtan uca, sahte başlıklar
 go test -run '^$' -fuzz FuzzNormalizeHost ./internal/proxy
+go test -run '^$' -fuzz FuzzPathTemplate ./internal/obs
+GATEWAY_URL=http://localhost:8087 node scripts/check-panel.mjs  # Chrome ile panel kontrolü
 ```
+
+`check-panel.mjs` 400 px ve masaüstünde taşma, konsol/CSP hatası, echo
+patlamasında 429 ve başlıklar, kanaryayı bozunca breaker'ın açılıp 503
+vermesini kontrol eder. Ekran görüntüleri `.artifacts/` altına gider.
+Kanarya cooldown içindeyse başarısız olur.
 
 Race (Windows'taki gcc 64-bit değil, bu yüzden WSL Docker'da):
 

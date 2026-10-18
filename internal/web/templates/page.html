@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>gateway · live traffic of every demo</title>
+<meta name="description" content="Live traffic through the gateway in front of every demo: requests per route, latency, rate limits and circuit breakers.">
+<link rel="icon" href="{{asset "favicon.svg"}}">
+<link rel="stylesheet" href="{{asset "panel.css"}}">
+<script src="{{asset "panel.js"}}" defer></script>
+</head>
+<body>
+<header class="wrap top"><a class="brand" href="/">gateway<span>/live</span></a>
+<nav>{{with .Home}}<a href="{{.}}/projects/gateway">about gateway</a>{{end}}</nav></header>
+<main class="wrap">
+<section class="intro">
+<h1>Every demo on this site goes through this gateway</h1>
+<p>It is a small reverse proxy written in Go. It picks the demo by host name, limits each visitor with my {{if .Home}}<a href="{{.Home}}/projects/throttle">throttle</a>{{else}}throttle{{end}} library, and shuts out a failing backend with a circuit breaker. Below is its traffic right now. Only totals per route are kept: no addresses, no URLs.</p>
+</section>
+
+<p class="note" id="notice" role="status" hidden></p>
+
+<section class="section" aria-labelledby="traffic">
+<div class="section-head"><h2 id="traffic">Traffic</h2>
+<p class="legend muted" aria-hidden="true"><span><span class="key ok"></span> answered</span> <span><span class="key client"></span> 4xx</span> <span><span class="key server"></span> 5xx</span> <span><span class="key limited"></span> rate limited</span> <span><span class="key open"></span> breaker open</span> <span class="axis">a bar per second, up to 5 min, newest on the right</span></p></div>
+<div class="routes" id="routes"><p class="muted" id="loading">Loading the numbers…</p></div>
+<h3 class="sub">This page's own routes</h3>
+<div class="routes" id="builtin"></div>
+</section>
+
+<section class="section card demo" aria-labelledby="try">
+<h2 id="try">Run into a rate limit</h2>
+<p><span class="mono">/demo/echo</span> allows each visitor <strong>{{.Echo}}</strong> (token bucket). Send a burst and watch your own requests get refused with <span class="mono">429 Too Many Requests</span>. The refusal comes from the same code that protects the demos, headers included.</p>
+<div class="group">
+<button class="button" data-echo="1">Send 1 request</button>
+<button class="button" data-echo="10">Send 10 at once</button>
+</div>
+<div class="shots" id="echo-shots" aria-live="polite"></div>
+<p class="muted" id="echo-sum"></p>
+<table class="list headers" id="echo-headers" hidden>
+<caption class="muted">Headers of the last answer</caption>
+<tbody>
+<tr><th scope="row" class="mono">status</th><td data-h="status"></td></tr>
+<tr><th scope="row" class="mono">RateLimit-Limit</th><td data-h="RateLimit-Limit"></td></tr>
+<tr><th scope="row" class="mono">RateLimit-Remaining</th><td data-h="RateLimit-Remaining"></td></tr>
+<tr><th scope="row" class="mono">RateLimit-Reset</th><td data-h="RateLimit-Reset"></td></tr>
+<tr><th scope="row" class="mono">Retry-After</th><td data-h="Retry-After"></td></tr>
+<tr><th scope="row" class="mono">X-Request-ID</th><td data-h="X-Request-ID"></td></tr>
+</tbody></table>
+</section>
+
+<section class="section card demo" aria-labelledby="canary">
+<h2 id="canary">Break the canary</h2>
+<p>The canary is a tiny backend inside the gateway, there only to be broken; no real demo is touched. Break it and its <strong>circuit breaker</strong> opens: once {{.FailurePercent}}% of at least {{.MinRequests}} requests fail, or {{.HealthFailures}} health checks in a row (one every {{.HealthInterval}}), requests are refused at once with a 503 instead of waiting on a dead backend. After {{.OpenFor}} the breaker is <em>half-open</em> and lets one probe through. If the canary is still down it stays open twice as long (up to {{.MaxOpenFor}}); once the canary is back, the probe succeeds and it closes.</p>
+<div class="status">
+<p>Canary: <strong id="canary-state">…</strong></p>
+<p>Breaker: <span class="chip state" id="canary-breaker">…</span></p>
+</div>
+<div class="group">
+<button class="button" id="break">Break it for {{.BreakFor}}</button>
+<button class="button secondary" id="poke">Send 5 requests</button>
+</div>
+<p class="muted small">Anyone may break it, once every {{.Cooldown}} over all visitors. Requests to it are limited to {{.CanaryLimit}}.</p>
+<div class="shots" id="canary-shots" aria-live="polite"></div>
+<h3 class="sub">Breaker changes</h3>
+<ol class="events" id="events"><li class="muted">None yet.</li></ol>
+</section>
+</main>
+<footer class="wrap foot">
+<p class="muted">The numbers come from the gateway's own counters, polled once a second. The same counters are served in Prometheus format on an internal port, along with a latency histogram. Latency is the time until the response headers, so a long-running stream does not count as slow.</p>
+{{with .Home}}<p class="muted">Part of <a href="{{.}}">{{.}}</a>, a live showcase of my projects.</p>{{end}}
+<noscript><p class="muted">The live numbers need JavaScript.</p></noscript>
+</footer>
+</body></html>

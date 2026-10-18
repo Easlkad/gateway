@@ -35,5 +35,10 @@
       "methods": ["GET", "HEAD", "POST"],
       "breaker": { "open_for": "10s", "health_interval": "3s" }
     }
-  ]
+  ],
+  "panel": {
+    "hosts": ["gateway.easlkad.live"],
+    "echo_limit": { "rate": 1, "burst": 5 },
+    "canary": { "break_for": "20s", "cooldown": "60s" }
+  }
 }

@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/Easlkad/gateway/internal/config"
 )
@@ -56,16 +57,22 @@ func normalizeHost(h string) string {
 	return h
 }
 
-// responseWriter remembers the status and size of a response.
+// responseWriter remembers the status, size and start of a response, and
+// the gateway's decisions about it, for the access log.
 type responseWriter struct {
 	http.ResponseWriter
-	status int
-	bytes  int64
+	status  int
+	bytes   int64
+	wroteAt time.Time
+
+	limit       string // the policy that refused the request
+	breakerOpen bool
 }
 
 func (w *responseWriter) WriteHeader(code int) {
 	if w.status == 0 && code >= 200 {
 		w.status = code
+		w.wroteAt = time.Now()
 	}
 	w.ResponseWriter.WriteHeader(code)
 }
@@ -73,6 +80,7 @@ func (w *responseWriter) WriteHeader(code int) {
 func (w *responseWriter) Write(b []byte) (int, error) {
 	if w.status == 0 {
 		w.status = http.StatusOK
+		w.wroteAt = time.Now()
 	}
 	n, err := w.ResponseWriter.Write(b)
 	w.bytes += int64(n)

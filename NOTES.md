@@ -1,7 +1,17 @@
 # NOTES — gateway
 
 ## Durum (2026-10-18)
-**Aşama 1 ve 2 bitti.** Sıradaki: Aşama 3 (slog access log, admin `/metrics`, halka tampon, canlı panel, "kendini dene", kanarya). Spec: `PROJECT.md`.
+**Aşama 1, 2 ve 3 bitti.** Sıradaki: Aşama 4 (vitrin entegrasyonu: compose'da tüm demoların önüne almak, edge → gateway, `check-gateway.mjs` (temeli `scripts/check-panel.mjs`), site kartı/proje sayfası, deploy notu). Spec: `PROJECT.md`.
+
+## Aşama 3 — ne var
+- Kararlar (kullanıcı onayladı, hepsi öneri yönünde): `/metrics` elle yazılmış Prometheus metni (bağımlılık yok); panel 1 sn polling (SSE değil); kanarya süreç içi `RoundTripper` (ayrı container yok); config'te üst düzey `panel` bloğu.
+- `internal/obs`: `Observer` (`proxy.New` kurar, `gw.Observer()`). `Record(Entry)` hem JSON access log satırı yazar hem sayar. Route başına 300 sn halka tampon (5 tür: ok/4xx/5xx/limited/breaker + histogram) ve baştan beri sayaçlar (metrik). Gecikme = TTFB; limit/breaker retleri ölçülmez. p50/p95 aynı 13 kovadan interpolasyonla. Breaker değişimlerinin son 20'si (`BreakerChange`, onChange'den). IP: günlük, yalnız bellekte duran anahtarla HMAC (16 hex). `PathTemplate` query'yi atar, ID gibi parçalar `:id` olur (hex için en az bir rakam şartı: "facade" kelimesi kalsın).
+- `internal/canary`: `Break()` global cooldown, `State()`, `RoundTrip` (bozuksa `ErrBroken`, sağlıklıysa 0–8 ms gecikmeyle 200; `/healthz` "ok"). Sahte saatle çalışır.
+- `proxy`: `lookup(r)` önce host, sonra route'un `paths` haritası (tam yol) → panel host'unda `/demo/echo` ve `/demo/canary` ayrı route'lar (ayrı limit, ayrı metrik satırı). `route.local` = upstream yerine yerel handler (panel, echo); bunlarda `RateLimit-*` izinli yanıtta da set edilir (`limit.Decision.Result` artık izinli durumda ilk politikanın sonucu). Kanarya upstream'i `g.upstreams["canary"]` (URL ile değil, paylaşılamasın), sağlık kontrolü kanaryanın kendi transport'uyla. `observe` recover'dan sonra çalışır; yazılmamış yanıt 200, istemci gitmişse 499.
+- `internal/web`: sayfa + `/static/*` (hash'li sürüm, bilinmeyen dosya → temalı 404) + `GET /api/stats?since=` + `POST /demo/canary/break` (Sec-Fetch-Site/Origin kontrolü). CSP throttle demosuyla aynı. JS: canvas yığılmış çubuklar, dar ekranda çubuk ≥ 2 px olacak kadar saniye gösterir.
+- Kanarya breaker varsayılanı: min 4, open 5s → max 10s (önce 20s idi; döngü ~37 sn sürüyordu, 10s ile ~25–30 sn), sağlık 2s×2. Breaker kapatılamaz (config hatası).
+- Testler: obs (snapshot/since/halka taşması, quantile, olay sınırı, log satırı + IP/query sızmıyor + gün değişince hash değişiyor, metrik metni), canary (bozma/cooldown/iyileşme), config (panel varsayılanları + 9 hatalı durum), web (`Describe`), proxy (log+metrik uçtan uca, panel: CSP, echo 429 + azalan Remaining, host dışı `/demo/echo` normal route'a gider, cross-origin bozma 403; kanarya sahte saatle tam döngü: 502×3 → 503 → başarısız probe → 503 (10s) → iyileşince closed, olay listesi ve metrikler). Race `-count=3` temiz, FuzzHandler 30s, FuzzPathTemplate 20s temiz. `scripts/check-panel.mjs` (Chrome CDP) yerel binary'ye karşı geçti; 400 px ve masaüstü taşma yok.
+- Yerel deneme: scratchpad'de `listen 127.0.0.1:18080` + `panel.listen 127.0.0.1:18087` + ölü bir route ile çalıştırıldı; tam breaker döngüsü ve `/metrics` gözle kontrol edildi.
 
 ## Aşama 2 — ne var
 - `internal/limit`: `New(config.Limit)` ile beş throttle algoritmasından bellek içi limiter. `Check(ctx, key, policies...)` sırayla sorar ve ilk retteste durur (route → ip). Böylece reddedilen istek sonraki limiti harcamaz. `Decision.Denied.Name` ("route"/"ip") Aşama 3 log/metrik için hazır. Hata olursa fail-open.
@@ -18,7 +28,7 @@
 - `internal/proxy`: `New(cfg, log)`, `Listeners()`, `Handler(listen)`, `Drain()`, `Close()`. Route başına ayrı `http.Transport` (`ResponseHeaderTimeout` = route timeout, `MaxConnsPerHost`, `DisableCompression`). `httputil.ReverseProxy` + `Rewrite`.
   - Gövde: `MaxBytesReader` + `ResponseController.SetReadDeadline`. EOF'ta deadline kalkar. Hatada deadline `now` yapılır, çünkü net/http kırık gövdenin kalanını okumaya çalışıyor ve deadline yoksa sonsuza kadar asılıyordu (test bunu yakaladı).
   - Drain: SSE yanıtları `ModifyResponse`'ta kayda girer. `Drain()` context'leri iptal eder, ReverseProxy `ErrAbortHandler` ile bağlantıyı keser. Drain sonrası başlayan akış hemen kesilir.
-  - `responseWriter` (status/bytes, `Unwrap`) Aşama 3'te access log için hazır. `fail()` düz metin. Aşama 2'de tema uyumlu hale gelecek.
+  - `responseWriter` (status/bytes/wroteAt, limit/breaker kararı, `Unwrap`).
   - Fuzz bulgusu: `Header.Del` yalnız kanonik anahtarı siliyor. İstemci IP başlıkları artık `EqualFold` ile siliniyor.
 - `cmd/gateway`: `-config`, `-check`. Önce bütün adresler bind edilir, sonra servis başlar. Admin: `GET /healthz`. SIGTERM → Drain → Shutdown (timeout'ta Close).
 - Testler: config tablosu (24 hatalı durum + toplu hata), proxy uçtan uca (güvenilmeyen/güvenilir peer başlıkları, hop-by-hop, Server sızıntısı, routing, 405/413 (bildirilen + chunked), 408 slowloris gövde, 502/504, request ID, SSE tamponsuz + Drain, graceful shutdown), recover, 2 fuzz. Race temiz (Docker, `-count=3`). Binary duman testi Docker'da yapıldı (200/502/404, bad config exit 2, SIGTERM exit 0).

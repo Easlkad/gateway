@@ -75,7 +75,7 @@ func run(ctx context.Context, c *config.Config, log *slog.Logger) error {
 		}
 	}
 	if c.Admin != "" {
-		if err := listen(c.Admin, admin()); err != nil {
+		if err := listen(c.Admin, admin(gw.Observer().Metrics())); err != nil {
 			closeAll(lns)
 			return err
 		}
@@ -116,8 +116,9 @@ func run(ctx context.Context, c *config.Config, log *slog.Logger) error {
 	return err
 }
 
-func admin() http.Handler {
+func admin(metrics http.Handler) http.Handler {
 	mux := http.NewServeMux()
+	mux.Handle("GET /metrics", metrics)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		fmt.Fprintln(w, "ok")

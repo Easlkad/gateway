@@ -40,7 +40,8 @@ type Policy struct {
 type Decision struct {
 	// Denied is the policy that refused the request; nil when allowed.
 	Denied *Policy
-	// Result is the denying policy's result, for its headers.
+	// Result is the denying policy's result, for its headers. When every
+	// policy allowed the request, it is the first one's.
 	Result throttle.Result
 	// Wait is how long the request must wait its turn (leaky buckets).
 	Wait time.Duration
@@ -52,6 +53,7 @@ type Decision struct {
 // a bug in limiting should not take the demos down.
 func Check(ctx context.Context, key string, policies ...*Policy) Decision {
 	var d Decision
+	first := true
 	for _, p := range policies {
 		if p == nil {
 			continue
@@ -63,15 +65,18 @@ func Check(ctx context.Context, key string, policies ...*Policy) Decision {
 		if !res.Allowed {
 			return Decision{Denied: p, Result: res}
 		}
+		if first {
+			d.Result, first = res, false
+		}
 		d.Wait = max(d.Wait, res.Wait)
 	}
 	return d
 }
 
-// SetHeaders writes the rate limit headers of a denial: RateLimit-Limit,
+// SetHeaders writes the rate limit headers of Result: RateLimit-Limit,
 // RateLimit-Remaining, RateLimit-Reset and Retry-After, as throttlehttp does.
-// Allowed responses carry none, so they cannot clash with the headers the
-// demos set for their own limits.
+// The gateway sets them on denials only, and on answers it makes itself:
+// answers from the demos carry their own for their own limits.
 func (d Decision) SetHeaders(h http.Header) {
 	res := d.Result
 	h.Set("RateLimit-Limit", strconv.Itoa(res.Limit))
