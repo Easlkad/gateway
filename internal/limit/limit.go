@@ -32,7 +32,7 @@ func New(l config.Limit, opts ...throttle.Option) throttle.Limiter {
 
 // Policy is a limiter with the name it is reported under.
 type Policy struct {
-	Name    string // "route" or "ip"
+	Name    string // "key", "route" or "ip"
 	Limiter throttle.Limiter
 }
 

@@ -3,6 +3,9 @@
 ## Durum (2026-10-18)
 **Aşama 1–4 bitti; proje yerelde tamam** (bitti kriteri sağlandı). Deploy kullanıcıda. Sıradaki proje: pulse (showcase ikinci grup). Spec: `PROJECT.md`.
 
+## settle için ekleme (2026-10-19)
+- `routes[].key_limit` (`header` + limit nesnesi): başlık değerinin SHA-256 özetine göre route limiti, adres limitlerinden önce bakılır; başlıksız istekler yalnız adres limitlerine tabi. Metrik `policy="key"`. Test `TestKeyLimit` (tek key iki adres, iki key tek adres, reddin adres hakkını harcamaması, başlıksız istek, başka route etkilenmez) + config doğrulaması; mutasyon (adrese göre sayma) yakalandı. settle Aşama 6 (Karar 4) için.
+
 ## Aşama 4 — ne var (ayrıntı + deploy notu: showcase `NOTES.md` → "gateway — bitti")
 - Kararlar (kullanıcı onayladı, hepsi öneri yönünde): iki config imajda (showcase `deploy/gateway.json` Host, `deploy/gateway.local.json` port; build'de `-check`, verify'da jq ile politika eşitliği); admin `:9087` yalnız lab ağında; gateway'de yalnız global IP limiti 20/sn burst 200 (+ panel limitleri), demolar kendi limitlerini korur; Cloudflare kuralları olduğu gibi.
 - Bu repoda kod değişikliği yok. Gateway showcase'te `cmd/gateway/Dockerfile` ile build edilir (gateway + throttle yan yana, `gateway.example.json` config testi için kopyalanır).

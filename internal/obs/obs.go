@@ -63,7 +63,7 @@ type Entry struct {
 	Bytes          int64
 	RequestID      string
 	Client         string // the rate limit key; hashed before it is logged
-	Limit          string // the policy that refused the request: "route", "ip" or ""
+	Limit          string // the policy that refused the request: "key", "route", "ip" or ""
 	Breaker        bool   // refused because the upstream's breaker was open
 }
 

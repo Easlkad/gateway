@@ -54,6 +54,7 @@ sayılır.
 | `home` | yok | Hata sayfalarındaki marka linki |
 | `ip_limit` | yok | İstemci adresi başına, bütün route'lar toplamında limit |
 | `routes[].rate_limit` | yok | İstemci adresi başına, bu route'ta limit |
+| `routes[].key_limit` | yok | API key başına, bu route'ta limit: limit nesnesi + `header` (ör. `Authorization`) |
 | `routes[].breaker.*` | açık | Aşağıya bakın |
 | `panel` | yok | Canlı trafik paneli, aşağıya bakın |
 
@@ -103,6 +104,12 @@ demolar `Origin`'i onunla karşılaştırıyor.
 
 ## Koruma
 
+- **Key limit:** `key_limit` olan route'ta, `header` başlığını taşıyan
+  istekler başlık değerine göre sayılır: aynı key farklı adreslerden tek
+  hak paylaşır, aynı adresin arkasındaki iki key ayrı hak alır. Bellekte
+  yalnız değerin SHA-256 özeti tutulur. Başlıksız isteklere yalnız adres
+  limitleri uygulanır. Key limiti en önce bakılır; reddettiği istek
+  adresin hakkını harcamaz. Metriklerde `policy="key"`.
 - **Rate limit:** anahtar, `throttlehttp.ClientIP` ile çözülen istemci
   adresidir (IPv6'da /64). Önce route limitine, sonra `ip_limit`'e bakılır.
   Route'un reddettiği istek global hakkı harcamaz. `429` yanıtında,

@@ -76,8 +76,10 @@ type Route struct {
 	// MaxConns caps the connections to the upstream. Default 64.
 	MaxConns int `json:"max_conns"`
 	// RateLimit is a limit per client address on this route.
-	RateLimit *Limit  `json:"rate_limit"`
-	Breaker   Breaker `json:"breaker"`
+	RateLimit *Limit `json:"rate_limit"`
+	// KeyLimit is a limit per API key on this route; nil for none.
+	KeyLimit *KeyLimit `json:"key_limit"`
+	Breaker  Breaker   `json:"breaker"`
 
 	// UpstreamURL is Upstream parsed.
 	UpstreamURL *url.URL `json:"-"`
@@ -136,6 +138,16 @@ type Limit struct {
 	Rate      int      `json:"rate"`
 	Per       Duration `json:"per"`   // default 1s
 	Burst     int      `json:"burst"` // default Rate; buckets only
+}
+
+// KeyLimit counts the requests that carry Header by its value, so one API
+// key gets the same allowance from any number of addresses and two keys
+// behind one address get one each. Values are kept as SHA-256 digests only.
+// Requests without the header are left to the address limits, which still
+// apply to every request.
+type KeyLimit struct {
+	Header string `json:"header"`
+	Limit
 }
 
 // Bucket reports whether the algorithm has a Burst.
@@ -268,6 +280,9 @@ func (r *Route) defaults(listen []string) {
 		r.Hosts[j] = strings.ToLower(h)
 	}
 	r.RateLimit.defaults()
+	if r.KeyLimit != nil {
+		r.KeyLimit.Limit.defaults()
+	}
 	b := &r.Breaker
 	def(&b.Window, 10*time.Second)
 	def(&b.OpenFor, 15*time.Second)
@@ -524,6 +539,12 @@ func (c *Config) validate() error {
 		}
 		r.UpstreamURL = u
 		r.RateLimit.validate(at+": rate_limit", bad)
+		if k := r.KeyLimit; k != nil {
+			if !headerRE.MatchString(k.Header) {
+				bad("%s: key_limit: header %q is not a header name", at, k.Header)
+			}
+			k.Limit.validate(at+": key_limit", bad)
+		}
 		r.Breaker.validate(at, bad)
 		if u != nil {
 			if b, ok := breakers[u.String()]; !ok {

@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"io"
 	"log/slog"
@@ -31,6 +32,8 @@ type route struct {
 	allow     string
 	maxBody   int64
 	limit     *limit.Policy    // nil for none
+	keyLimit  *limit.Policy    // nil for none
+	keyHeader string           // the header keyLimit counts by
 	breaker   *breaker.Breaker // nil when disabled
 	count5xx  bool
 	transport *http.Transport // nil when the route has no network upstream
@@ -61,6 +64,10 @@ func (g *Gateway) newRoute(c config.Route, up *upstream, builtin bool) *route {
 	rt.stats = g.obs.Route(c.Name, builtin, state)
 	if c.RateLimit != nil {
 		rt.limit = &limit.Policy{Name: "route", Limiter: limit.New(*c.RateLimit, throttle.WithClock(g.clock))}
+	}
+	if c.KeyLimit != nil {
+		rt.keyLimit = &limit.Policy{Name: "key", Limiter: limit.New(c.KeyLimit.Limit, throttle.WithClock(g.clock))}
+		rt.keyHeader = c.KeyLimit.Header
 	}
 	if up == nil {
 		return rt
@@ -104,6 +111,28 @@ func (rt *route) sub(path string) *route {
 	return rt.paths[path]
 }
 
+// key returns what the key limit counts r by, or "" when it does not apply:
+// no key limit, or no key on the request. Only a digest of the value is
+// kept, so the limiter's memory holds no API keys.
+func (rt *route) key(r *http.Request) string {
+	if rt.keyLimit == nil {
+		return ""
+	}
+	v := r.Header.Get(rt.keyHeader)
+	if v == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(v))
+	return string(sum[:])
+}
+
+// limited answers 429 for the policy that refused r.
+func (rt *route) limited(w *responseWriter, r *http.Request, d limit.Decision) {
+	w.limit = d.Denied.Name
+	d.SetHeaders(w.Header())
+	rt.g.fail(w, r, http.StatusTooManyRequests, "You are sending requests faster than this service accepts.")
+}
+
 func (rt *route) serve(w *responseWriter, r *http.Request) {
 	if !slices.Contains(rt.methods, r.Method) {
 		w.Header().Set("Allow", rt.allow)
@@ -114,16 +143,24 @@ func (rt *route) serve(w *responseWriter, r *http.Request) {
 		rt.g.tooLarge(w, r)
 		return
 	}
-	// The route's own limit first: a request it refuses does not use up the
-	// client's allowance over all routes.
+	// The narrowest limit first: a request refused by the key's limit does
+	// not use up its address's, and one refused by the route's does not use
+	// up the address's over all routes.
+	var wait time.Duration
+	if key := rt.key(r); key != "" {
+		d := limit.Check(r.Context(), key, rt.keyLimit)
+		if d.Denied != nil {
+			rt.limited(w, r, d)
+			return
+		}
+		wait = d.Wait
+	}
 	d := limit.Check(r.Context(), rt.g.limitKey(r), rt.limit, rt.g.ipLimit)
 	if d.Denied != nil {
-		w.limit = d.Denied.Name
-		d.SetHeaders(w.Header())
-		rt.g.fail(w, r, http.StatusTooManyRequests, "You are sending requests faster than this service accepts.")
+		rt.limited(w, r, d)
 		return
 	}
-	if d.Wait > 0 && !sleep(r.Context(), d.Wait) {
+	if wait = max(wait, d.Wait); wait > 0 && !sleep(r.Context(), wait) {
 		return // the client is gone
 	}
 	if rt.local != nil {

@@ -69,6 +69,54 @@ func TestRateLimitKeyFromTrustedProxy(t *testing.T) {
 	}
 }
 
+func TestKeyLimit(t *testing.T) {
+	var hits atomic.Int32
+	gw := newGateway(t, `{"listen":[":8080"],"trusted_proxies":["127.0.0.0/8"],"client_ip_header":"X-Real-IP",
+		"ip_limit":{"rate":4,"per":"1m"},"routes":[
+		{"name":"a","hosts":["a"],"upstream":"%[1]s","key_limit":{"header":"Authorization","rate":2,"per":"1m"}},
+		{"name":"b","hosts":["b"],"upstream":"%[1]s"}]}`, echo("up", &hits))
+	ts := serve(t, gw, ":8080")
+	key := func(k, ip string) []string { return []string{"Authorization", "Bearer " + k, "X-Real-IP", ip} }
+
+	// One key from two addresses shares one allowance.
+	for i, c := range []struct {
+		h    []string
+		want int
+	}{{key("k1", "192.0.2.1"), 200}, {key("k1", "192.0.2.2"), 200}, {key("k1", "192.0.2.3"), 429}} {
+		if resp, body := get(t, ts, "a", c.h...); resp.StatusCode != c.want {
+			t.Fatalf("k1 #%d: %d %s", i, resp.StatusCode, body)
+		}
+	}
+	resp, _ := get(t, ts, "a", key("k1", "192.0.2.1")...)
+	if h := resp.Header; h.Get("RateLimit-Limit") != "2" || h.Get("Retry-After") != "30" {
+		t.Errorf("429 headers: %v", h)
+	}
+	// The refusals did not use up the address's allowance: 192.0.2.1 made
+	// one allowed request, so three are left, and a second key behind the
+	// same address gets its own two.
+	for i, want := range []int{200, 200, 429} {
+		if resp, _ := get(t, ts, "a", key("k2", "192.0.2.1")...); resp.StatusCode != want {
+			t.Fatalf("k2 #%d: %d", i, resp.StatusCode)
+		}
+	}
+	// Without the header only the address limits apply.
+	for i, want := range []int{200, 429} {
+		if resp, _ := get(t, ts, "a", "X-Real-IP", "192.0.2.1"); resp.StatusCode != want {
+			t.Fatalf("no key #%d: %d", i, resp.StatusCode)
+		}
+	}
+	// The key limit is the route's own: the same key on b is not counted.
+	if resp, _ := get(t, ts, "b", key("k1", "192.0.2.9")...); resp.StatusCode != 200 {
+		t.Fatalf("b: %d", resp.StatusCode)
+	}
+	if hits.Load() != 6 {
+		t.Errorf("upstream saw %d requests", hits.Load())
+	}
+	if !strings.Contains(metrics(t, gw), `gateway_rate_limited_total{route="a",policy="key"} 3`) {
+		t.Errorf("metrics:\n%s", metrics(t, gw))
+	}
+}
+
 // TestDemoRateLimitHeadersPass checks that a demo's own rate limit headers
 // reach the client as they are, not doubled up with the gateway's.
 func TestDemoRateLimitHeadersPass(t *testing.T) {

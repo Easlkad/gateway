@@ -58,7 +58,8 @@ func TestDefaults(t *testing.T) {
 
 func TestLimitDefaults(t *testing.T) {
 	c, err := config.Parse(strings.NewReader(`{"listen":[":1"],"ip_limit":{"rate":20},
-		"routes":[{"name":"a","upstream":"http://a","rate_limit":{"algorithm":"sliding_window","rate":5,"per":"1m"}}]}`))
+		"routes":[{"name":"a","hosts":["a"],"upstream":"http://a","rate_limit":{"algorithm":"sliding_window","rate":5,"per":"1m"}},
+			{"name":"b","hosts":["b"],"upstream":"http://b","key_limit":{"header":"Authorization","rate":3}}]}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,6 +68,9 @@ func TestLimitDefaults(t *testing.T) {
 	}
 	if l := *c.Routes[0].RateLimit; l.Burst != 0 || l.Per.D() != time.Minute {
 		t.Errorf("rate_limit: %+v", l)
+	}
+	if l := c.Routes[1].KeyLimit; l.Header != "Authorization" || l.Algorithm != "token_bucket" || l.Burst != 3 || l.Per.D() != time.Second {
+		t.Errorf("key_limit: %+v", l)
 	}
 }
 
@@ -141,6 +145,8 @@ func TestInvalid(t *testing.T) {
 		{"no rate", `{"ip_limit":{},` + route("")[1:], "ip_limit: rate must be positive"},
 		{"window burst", route(`,"rate_limit":{"algorithm":"fixed_window","rate":5,"burst":10}`), "burst is only for"},
 		{"too fast", route(`,"rate_limit":{"rate":10,"per":"5ns"}`), "more than one per nanosecond"},
+		{"key header", route(`,"key_limit":{"header":"Auth orization","rate":1}`), `key_limit: header "Auth orization"`},
+		{"key rate", route(`,"key_limit":{"header":"Authorization"}`), "key_limit: rate must be positive"},
 		{"ratio", route(`,"breaker":{"failure_ratio":1.5}`), "failure_ratio"},
 		{"open times", route(`,"breaker":{"open_for":"1m","max_open_for":"30s"}`), "max_open_for is shorter"},
 		{"health path", route(`,"breaker":{"health_path":"healthz"}`), `health_path "healthz"`},

@@ -61,7 +61,7 @@ func (o *Observer) WriteMetrics(w io.Writer) error {
 			}
 		}
 	}
-	head("gateway_rate_limited_total", "counter", "Requests refused by a rate limit, by route and policy (route or ip).")
+	head("gateway_rate_limited_total", "counter", "Requests refused by a rate limit, by route and policy (key, route or ip).")
 	for i, r := range o.routes {
 		for _, p := range slices.Sorted(maps.Keys(all[i].limited)) {
 			fmt.Fprintf(b, "gateway_rate_limited_total{route=%q,policy=%q} %d\n", r.name, p, all[i].limited[p])
